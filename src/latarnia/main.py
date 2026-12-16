@@ -415,7 +415,9 @@ totp_provider = TOTPAuthProvider(
     dev_bypass=_dev_totp_bypass_enabled,
 )
 jwt_auth = JWTAuth(_jwt_secret_loader)
-token_store = MachineTokenStore(auth_db, jwt_auth)
+token_store = MachineTokenStore(
+    auth_db, jwt_auth, user_store=user_store, role_store=role_store,
+)
 # Enforce JWT on the MCP gateway (cap-021): Bearer required, tool list scoped,
 # X-Latarnia-App-Role forwarded to per-app MCP servers.
 if mcp_gateway is not None:
@@ -467,7 +469,6 @@ app = FastAPI(
 # untouched. MCP auth is enforced inside the gateway.
 app.add_middleware(
     JWTAuthMiddleware,
-    jwt_auth=jwt_auth,
     token_store=token_store,
     session_store=session_store,
     cookie_name=config_manager.config.auth.cookie_name,

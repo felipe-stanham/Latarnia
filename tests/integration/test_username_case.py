@@ -23,6 +23,7 @@ from psycopg.rows import dict_row
 from latarnia.auth import AuthDB
 from latarnia.auth.jwt_auth import JWTAuth
 from latarnia.auth.providers import TOTPAuthProvider
+from latarnia.auth.roles import RoleStore
 from latarnia.auth.routes import build_auth_router
 from latarnia.auth.sessions import SessionStore
 from latarnia.auth.tokens import MachineTokenStore
@@ -190,7 +191,9 @@ def ctx(monkeypatch):
     sessions = SessionStore(db, cfg)
     totp = TOTPAuthProvider(db, lambda: totp_key, issuer="Test")
     jwt_auth = JWTAuth(lambda: jwt_secret)
-    token_store = MachineTokenStore(db, jwt_auth)
+    token_store = MachineTokenStore(
+        db, jwt_auth, user_store=users, role_store=RoleStore(db, users),
+    )
     app = FastAPI()
     app.include_router(
         build_auth_router(db, users, sessions, totp, cfg,

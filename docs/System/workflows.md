@@ -476,12 +476,14 @@ sequenceDiagram
     Client->>Client: GET /api/apps\nAuthorization: Bearer <jwt>
     Client->>MW: GET /api/apps [Authorization: Bearer jwt]
     Note over MW: JWTAuthMiddleware intercepts all /api/* requests
-    MW->>MW: JWTAuth.validate(token)
-    MW->>DB: MachineTokenStore.is_active(token_hash): a record exists and is not revoked
-    alt JWT invalid, expired, or revoked
+    MW->>MTS: authorize(token)
+    MTS->>MTS: JWTAuth.validate(token) (signature, expiry)
+    MTS->>DB: token record exists and is not revoked; owner exists and is active; owner's current roles
+    alt JWT invalid, expired, revoked, or owner missing/inactive
         MW-->>Client: 401 Unauthorized
     else Valid
-        MW->>MW: Attach JWT claims (app_scope) to the request
+        MTS-->>MW: claims capped at owner's current role (super only if owner is superuser; apps[app] = lower of token and owner role)
+        MW->>MW: Attach the capped claims (app_scope) to the request
         MW-->>Client: 200 OK (response filtered to apps in scope)
     end
 
@@ -491,6 +493,8 @@ sequenceDiagram
 ```
 
 `LATARNIA_JWT_SECRET` (from `secrets.env`) is the HS256 signing key. Any logged-in user may create a token. A superuser may grant any role. A non-superuser may grant on each App only a role no higher than their own role on that App (order: `ROLE_VALUES` in `src/latarnia/auth/roles.py`), and only a superuser may grant `full`; otherwise the request returns 403 and no token is created.
+
+The role granted at creation is not a permanent entitlement: on every use `MachineTokenStore.authorize()` caps the token at its owner's current role (a demoted or deactivated owner lowers or voids the token at the next request), and a token whose owner is missing or inactive is rejected.
 
 ## 12. MCP Gateway Bearer Auth Flow
 
@@ -508,12 +512,11 @@ sequenceDiagram
     Note over Caddy: /mcp/* has NO forward_auth<br/>(gateway validates the JWT internally)
     Caddy->>GW: Proxy request (Bearer header forwarded)
 
-    GW->>GW: Validate JWT signature + expiry
-    GW->>DB: SELECT machine_tokens WHERE token_hash=SHA256(jwt) AND revoked_at IS NULL
-    alt Invalid or revoked
+    GW->>DB: MachineTokenStore.authorize(jwt): signature + expiry, record not revoked, owner active, owner's current roles
+    alt Invalid, revoked, or owner missing/inactive
         GW-->>Agent: 401 Unauthorized
     else Valid
-        GW->>GW: Extract app_scope from JWT claims (ContextVar per connection)
+        GW->>GW: Extract app_scope from the owner-capped claims (ContextVar per connection)
         Note over GW: Tool list filtered to apps the token has access to
         GW->>AppMCP: Connect to app MCP server\nX-Latarnia-App-Role: <role_from_scope>
         GW-->>Agent: SSE stream open; aggregated tool list (scoped)
@@ -526,7 +529,7 @@ sequenceDiagram
     end
 ```
 
-The MCP Gateway uses a per-connection `ContextVar` to carry the token's app scope — this isolates concurrent connections. Websocket and `/mcp` traffic passes through `JWTAuthMiddleware` without session-cookie gating; JWT is the sole credential path for machine clients on `/mcp`.
+The MCP Gateway uses a per-connection `ContextVar` to carry the token's app scope — this isolates concurrent connections. The claims are capped once, when the SSE connection opens; a connection that is already open keeps them until it reconnects. Websocket and `/mcp` traffic passes through `JWTAuthMiddleware` without session-cookie gating; JWT is the sole credential path for machine clients on `/mcp`.
 
 ## 13. Caddy Ingress — App Request Flow
 

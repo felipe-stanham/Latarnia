@@ -238,20 +238,17 @@ class MCPGateway:
     def _authorize_scope(self, scope) -> Optional[dict]:
         """Validate the Bearer JWT on an incoming MCP SSE connection.
 
-        Returns claims for a valid, non-revoked token, else None (-> 401).
+        Returns claims for a valid, non-revoked token whose owner is active,
+        capped at the owner's current role (T-0030), else None (-> 401).
         """
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
         auth = headers.get("authorization", "")
         if not auth.startswith("Bearer "):
             return None
         token = auth[7:].strip()
-        claims = self.jwt_auth.validate(token)
-        if claims is None:
-            return None
-        if self.token_store is not None and \
-                not self.token_store.is_active(self.jwt_auth.token_hash(token)):
-            return None
-        return claims
+        if self.token_store is not None:
+            return self.token_store.authorize(token)
+        return self.jwt_auth.validate(token)
 
     @staticmethod
     async def _send_401(send) -> None:
