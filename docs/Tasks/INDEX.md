@@ -31,5 +31,5 @@
 | [T-0027](T-0027.md) | Health monitor probes every running Service App | [ ] |
 | [T-0028](T-0028.md) | MCP Tool Index includes running Apps after a platform restart | [ ] |
 | [T-0029](T-0029.md) | Remove dead MCP version-bump hook and Redis pub/sub leftovers | [ ] |
-| [T-0030](T-0030.md) | A Machine Token never grants more than its owner's current role | [IN PROGRESS] |
+| [T-0030](T-0030.md) | A Machine Token never grants more than its owner's current role | [DONE] |
 | [T-0031](T-0031.md) | Login limits failed attempts and records who logs in | [ ] |
