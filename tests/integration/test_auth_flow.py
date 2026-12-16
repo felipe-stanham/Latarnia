@@ -51,8 +51,8 @@ def ctx(monkeypatch):
     sessions = SessionStore(db, cfg)
     totp = TOTPAuthProvider(db, lambda: totp_key, issuer="Test")
     jwt_auth = JWTAuth(lambda: jwt_secret)
-    token_store = MachineTokenStore(db, jwt_auth)
     roles = RoleStore(db, users)
+    token_store = MachineTokenStore(db, jwt_auth, user_store=users, role_store=roles)
     app = FastAPI()
     app.include_router(
         build_auth_router(db, users, sessions, totp, cfg, role_store=roles,

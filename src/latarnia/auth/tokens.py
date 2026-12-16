@@ -6,13 +6,19 @@ import logging
 from datetime import datetime
 from typing import Optional
 
+from .roles import ROLE_VALUES
+
 logger = logging.getLogger("latarnia.auth.tokens")
 
 
 class MachineTokenStore:
-    def __init__(self, auth_db, jwt_auth):
+    def __init__(self, auth_db, jwt_auth, user_store, role_store):
+        # user_store and role_store are required: without them `authorize()`
+        # could not cap a token at its owner's current role (T-0030).
         self.db = auth_db
         self.jwt = jwt_auth
+        self.users = user_store
+        self.roles = role_store
 
     def create_token(self, user_id, label: str, app_scope: dict, is_super: bool,
                      granted_by, expires_at: Optional[datetime] = None) -> str:
@@ -72,3 +78,49 @@ class MachineTokenStore:
             (token_hash,),
         )
         return bool(row) and row["revoked_at"] is None
+
+    def authorize(self, token: str) -> Optional[dict]:
+        """Validate a raw token and return its claims capped at its owner's role.
+
+        Returns None (reject) unless the JWT is valid and unexpired, its record
+        exists and is not revoked, and its owner exists and is active. The
+        returned claims are a copy: `super` holds only while the owner is still
+        a superuser, and each `apps[app]` is the lower of the token's role and
+        the owner's current role on that App (T-0030). The decoded claims are
+        never modified.
+        """
+        claims = self.jwt.validate(token)
+        if claims is None:
+            return None
+        if not self.is_active(self.jwt.token_hash(token)):
+            return None  # unknown or revoked
+
+        owner_id = claims.get("sub")
+        owner = self.users.get_user_by_id(owner_id) if owner_id else None
+        if not owner or not owner["is_active"]:
+            logger.debug("Machine token rejected: owner %s missing or inactive", owner_id)
+            return None
+
+        owner_is_super = bool(owner["is_superuser"])
+        token_apps = claims.get("apps")
+        if not isinstance(token_apps, dict):
+            token_apps = {}
+
+        # One role query per request, not one per App; a superuser needs none.
+        owner_roles = {} if owner_is_super else self.roles.get_all_roles(owner["id"])
+
+        capped_apps = {}
+        for app_name, token_role in token_apps.items():
+            # An unrecognised role in the token counts as `none` (fail closed).
+            if token_role not in ROLE_VALUES:
+                capped_apps[app_name] = "none"
+                continue
+            owner_role = "full" if owner_is_super else owner_roles.get(app_name, "none")
+            if owner_role not in ROLE_VALUES:
+                owner_role = "none"
+            capped_apps[app_name] = min(token_role, owner_role, key=ROLE_VALUES.index)
+
+        capped = dict(claims)
+        capped["super"] = bool(claims.get("super")) and owner_is_super
+        capped["apps"] = capped_apps
+        return capped

@@ -536,9 +536,9 @@ sequenceDiagram
 - No direct inter-app network connections
 - Caddy is the sole external ingress; app ports and Latarnia :8000 are blocked from external access by ufw
 - All external traffic to app web UIs passes through Caddy's `forward_auth` gate
-- All `/api/*` requests are gated by `JWTAuthMiddleware`: accepts Bearer JWT (validated + revocation-checked) or a valid session cookie; 401 otherwise
-- Machine clients (scripts, AI agents) authenticate with long-lived HS256 JWTs issued via `POST /api/auth/tokens` (any logged-in user; a non-superuser's per-App roles are capped at their own role on that App, and only a superuser may grant `full`, else 403). JWT revocation is a DB lookup on every request
-- MCP Gateway requires a Bearer JWT to open the SSE session; per-connection `ContextVar` carries the token's app scope to isolate concurrent agent connections
+- All `/api/*` requests are gated by `JWTAuthMiddleware`: accepts a Bearer JWT (checked by `MachineTokenStore.authorize()`) or a valid session cookie; 401 otherwise
+- Machine clients (scripts, AI agents) authenticate with long-lived HS256 JWTs issued via `POST /api/auth/tokens` (any logged-in user; a non-superuser's per-App roles are capped at their own role on that App, and only a superuser may grant `full`, else 403). `MachineTokenStore.authorize()` (`src/latarnia/auth/tokens.py`) is the single validation for Machine Tokens, used by `JWTAuthMiddleware` and the MCP Gateway. On every use it checks signature/expiry, that the token's record exists and is not revoked (DB lookup), and that its owner exists and is active; it then returns a copy of the claims capped at the owner's current role: `super` only while the owner is still a superuser, and each `apps[app]` the lower of the token's role and the owner's current role on that App. A token therefore never outranks its owner, even after the owner is demoted
+- MCP Gateway requires a Bearer JWT to open the SSE session (validated by `authorize()`); per-connection `ContextVar` carries the token's capped app scope to isolate concurrent agent connections. An SSE connection that is already open keeps the claims from when it connected; later role changes apply to new connections
 
 ### Resource Management
 - No systemd resource limits (memory, CPU) are set on the generated App units

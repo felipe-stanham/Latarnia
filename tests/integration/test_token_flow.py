@@ -48,11 +48,11 @@ def ctx(monkeypatch):
     roles = RoleStore(db, users)
     totp = TOTPAuthProvider(db, lambda: b"x" * 32, issuer="Test")
     jwt_auth = JWTAuth(lambda: "test-jwt-secret-0123456789-abcdefghij")
-    tokens = MachineTokenStore(db, jwt_auth)
+    tokens = MachineTokenStore(db, jwt_auth, user_store=users, role_store=roles)
 
     app = FastAPI()
     app.add_middleware(
-        JWTAuthMiddleware, jwt_auth=jwt_auth, token_store=tokens,
+        JWTAuthMiddleware, token_store=tokens,
         session_store=sessions, cookie_name=COOKIE,
     )
     app.include_router(build_auth_router(
@@ -80,7 +80,7 @@ def ctx(monkeypatch):
         return u, sessions.create_session(u["id"])
 
     yield {"client": client, "users": users, "tokens": tokens, "roles": roles,
-           "jwt": jwt_auth, "make_user": make_user}
+           "jwt": jwt_auth, "make_user": make_user, "db": db}
     pg.drop_database(TEST_DB)
 
 
@@ -264,3 +264,92 @@ def test_non_superuser_unknown_app_and_empty_scope(ctx):
     bob, bob_token = ctx["make_user"]("bob")
     assert _mint(ctx, bob_token, {"unknown_app": "webUI-low"}).status_code == 403
     assert _mint(ctx, bob_token, {}).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# T-0030: a token never grants more than its owner's CURRENT role, on every use
+# ---------------------------------------------------------------------------
+
+def _bob_with_med_token(ctx):
+    """Admin, bob (webUI-med on app_a) and bob's `{"app_a": "webUI-med"}` token."""
+    admin, _ = ctx["make_user"]("admin", is_superuser=True)
+    bob, bob_session = ctx["make_user"]("bob")
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-med", granted_by=admin["id"])
+    r = _mint(ctx, bob_session, {"app_a": "webUI-med"})
+    assert r.status_code == 200
+    return admin, bob, r.json()["token"]
+
+
+def _get(ctx, path, raw):
+    ctx["client"].cookies.clear()
+    return ctx["client"].get(path, headers=_bearer(raw))
+
+
+def test_token_lowered_when_owner_role_lowered(ctx):
+    # t30-001: owner's role on app_a drops to webUI-low -> token is capped to it.
+    admin, bob, raw = _bob_with_med_token(ctx)
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "webUI-med"
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-low", granted_by=admin["id"])
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "webUI-low"
+    assert _get(ctx, "/api/apps/app_a", raw).status_code == 200
+
+
+def test_token_denied_when_owner_role_removed(ctx):
+    # t30-002: owner's role on app_a set to none -> 403 with the same token.
+    admin, bob, raw = _bob_with_med_token(ctx)
+    ctx["roles"].set_role(bob["id"], "app_a", "none", granted_by=admin["id"])
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "none"
+    assert _get(ctx, "/api/apps/app_a", raw).status_code == 403
+
+
+def test_token_restored_but_never_above_its_own_claim(ctx):
+    # t30-003: role restored -> token restored; role raised above the token's
+    # claim -> token stays at its own claim.
+    admin, bob, raw = _bob_with_med_token(ctx)
+    ctx["roles"].set_role(bob["id"], "app_a", "none", granted_by=admin["id"])
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-med", granted_by=admin["id"])
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "webUI-med"
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-full", granted_by=admin["id"])
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "webUI-med"
+    assert _get(ctx, "/api/apps/app_a", raw).status_code == 200
+
+
+def test_token_rejected_when_owner_inactive(ctx):
+    # t30-004: owner deactivated directly in the DB (token not revoked) -> 401.
+    admin, bob, raw = _bob_with_med_token(ctx)
+    assert _get(ctx, "/api/ping", raw).status_code == 200
+    ctx["db"].execute("UPDATE users SET is_active = FALSE WHERE id = %s", (bob["id"],))
+    assert _get(ctx, "/api/ping", raw).status_code == 401
+    assert ctx["tokens"].authorize(raw) is None
+
+
+def test_super_claim_dropped_when_owner_no_longer_superuser(ctx):
+    # t30-005: a superuser's token loses `super` once its owner is demoted, and
+    # is then bounded by the owner's role on each App in the token.
+    admin, _ = ctx["make_user"]("admin", is_superuser=True)
+    carol, carol_session = ctx["make_user"]("carol", is_superuser=True)
+    r = _mint(ctx, carol_session, {"app_a": "webUI-low"})
+    assert r.status_code == 200
+    raw = r.json()["token"]
+    assert ctx["jwt"].validate(raw)["super"] is True
+    assert _get(ctx, "/api/apps/app_b", raw).status_code == 200  # super: unscoped
+
+    ctx["db"].execute("UPDATE users SET is_superuser = FALSE WHERE id = %s", (carol["id"],))
+    ctx["roles"].set_role(carol["id"], "app_a", "webUI-med", granted_by=admin["id"])
+    claims = ctx["tokens"].authorize(raw)
+    assert claims["super"] is False
+    assert claims["apps"] == {"app_a": "webUI-low"}
+    assert _get(ctx, "/api/apps/app_b", raw).status_code == 403
+
+
+def test_mcp_gateway_applies_owner_cap_and_revocation(ctx):
+    # t30-006 (integration half): the MCP Gateway reads the capped claims.
+    from latarnia.managers.mcp_gateway import MCPGateway
+    admin, bob, raw = _bob_with_med_token(ctx)
+    gateway = MCPGateway(None, None, jwt_auth=ctx["jwt"], token_store=ctx["tokens"])
+    scope = {"headers": [(b"authorization", f"Bearer {raw}".encode())]}
+    assert MCPGateway._in_scope(gateway._authorize_scope(scope), "app_a") is True
+    ctx["roles"].set_role(bob["id"], "app_a", "none", granted_by=admin["id"])
+    assert MCPGateway._in_scope(gateway._authorize_scope(scope), "app_a") is False
+    ctx["tokens"].revoke_all_for_user(bob["id"])
+    assert gateway._authorize_scope(scope) is None

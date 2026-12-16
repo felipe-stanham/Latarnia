@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from latarnia.auth import AuthDB
 from latarnia.auth.jwt_auth import JWTAuth
 from latarnia.auth.providers import TOTPAuthProvider
+from latarnia.auth.roles import RoleStore
 from latarnia.auth.routes import build_auth_router
 from latarnia.auth.sessions import SessionStore
 from latarnia.auth.tokens import MachineTokenStore
@@ -50,7 +51,9 @@ def _stack(monkeypatch, dev_bypass):
     totp = TOTPAuthProvider(db, lambda: totp_key, issuer="Test",
                             dev_bypass=dev_bypass)
     jwt_auth = JWTAuth(lambda: os.urandom(32).hex())
-    token_store = MachineTokenStore(db, jwt_auth)
+    token_store = MachineTokenStore(
+        db, jwt_auth, user_store=users, role_store=RoleStore(db, users),
+    )
     app = FastAPI()
     app.include_router(
         build_auth_router(db, users, sessions, totp, cfg,

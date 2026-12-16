@@ -33,7 +33,7 @@ secret = None
 for line in open(sys.argv[1]):
     if line.startswith("LATARNIA_JWT_SECRET="):
         secret = line.split("=", 1)[1].strip()
-jwt = JWTAuth(lambda: secret); tokens = MachineTokenStore(db, jwt)
+jwt = JWTAuth(lambda: secret); tokens = MachineTokenStore(db, jwt, user_store=users, role_store=roles)
 from datetime import datetime, timedelta, timezone
 exp = datetime.now(timezone.utc) + timedelta(hours=2)
 tok_ok = tokens.create_token(low["id"], "t20-ok", {"example_full_app": "webUI-low"}, False, su["id"], exp)
