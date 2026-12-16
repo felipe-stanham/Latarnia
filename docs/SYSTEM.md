@@ -60,7 +60,9 @@ MCP servers are configured in `.mcp.json` at the project root.
 
 `example_full_app` and `example_companion` (in `examples/`) are the integration test fixtures for the platform. They exercise every platform feature: Postgres DB with migrations, MCP server with tools, Redis Streams, web UI proxy, and app dependencies. Any change to a platform feature must be accompanied by a corresponding update to `example_full_app` that exercises that feature.
 
-> **Source of truth:** `examples/` is committed to git. `apps/` is gitignored and populated from `examples/` during deployment. All changes to example apps must be made in `examples/`, never in `apps/`.
+> **Source of truth:** `examples/` is committed to git; `apps/` is gitignored. All changes to example apps must be made in `examples/`, never in `apps/`.
+
+> **Always current on `tst`:** every `tst` deploy also installs the current `examples/` Apps into `apps/` on the host; a `tst` deploy is not finished until both copies match the repo. The deploy Action does not do this (it never touches `apps/`): it is a manual step, see `docs/local/deployment.md`.
 
 To run integration tests locally, copy examples to `apps/`:
 ```
