@@ -35,3 +35,4 @@
 | [T-0031](T-0031.md) | Login limits failed attempts and records who logs in | [DONE] |
 | [T-0032](T-0032.md) | Every platform API route checks the caller's role | [DONE] |
 | [T-0033](T-0033.md) | The dashboard never renders App text as HTML; inactive user has no session; UI API proxy stays inside `/api/` | [IN PROGRESS] |
+| [T-0034](T-0034.md) | The minimal MCP example works with the current `mcp` library | [IN PROGRESS] |
