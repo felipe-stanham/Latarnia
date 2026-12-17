@@ -628,3 +628,28 @@ flowchart TD
     Empty -- no --> E404
     Empty -- yes --> Out[Prune components, rewrite servers,<br/>return page or schema]
 ```
+
+## 15. Login Attempt Limit and Audit Line (T-0031)
+
+How `POST /auth/login` limits failed attempts and records every login and setup attempt. Code: `post_login` in `src/latarnia/auth/routes.py`, rules in `src/latarnia/auth/login_limiter.py`. The limits (failures and window per IP and per username) are the `login_*` fields of `AuthConfig` in `src/latarnia/core/config.py`; they are not copied here.
+
+```mermaid
+flowchart TD
+    Req([POST /auth/login username + code]) --> Id[Normalize username;<br/>invalid shape becomes the key INVALID_USERNAME]
+    Id --> Chk{LoginLimiter.check<br/>IP and username}
+    Chk -- blocked --> B429[429 + Retry-After<br/>audit: result=blocked, reason=ip or user]
+    Chk -- allowed --> Look{Valid username?}
+    Look -- no --> Fail
+    Look -- yes --> Auth{Known + active +<br/>TOTP code valid?}
+    Auth -- no --> Fail[record_failure for IP and username<br/>audit: result=failed, reason<br/>401 same message for every reason]
+    Auth -- yes --> Ok[create session, record_success IP+username<br/>audit: result=ok, 303 redirect]
+```
+
+- **Per IP:** always applies, also to an IP the username already logged in from.
+- **Per username:** counts failures from any IP, but is skipped for a known IP, one from which that username already logged in (or completed setup) since the platform started. This keeps a stranger from locking the owner out from the owner's own IP.
+- **Order:** the check runs before the user lookup and the code check, so a blocked attempt cannot confirm a guess and does not use up a TOTP window.
+- **In memory:** the counters and known IPs reset on restart, and one uvicorn process is assumed.
+- **Limit of the design (eviction):** each of the three tables (IPs, usernames, known IPs) is capped at `MAX_KEYS`, dropping the least recently updated key first. An attacker using thousands of IPs can push a username's counter out of the table and so reset it.
+- **Limit of the design (known IP):** a known IP is exempt only from the username limit. It is still subject to the IP limit.
+- **Audit line:** every login and setup attempt writes one INFO line on the `latarnia.auth.audit` logger (`auth_event`, `result`, `reason`, `user`, `user_id`, `ip`, `retry_after`). The username is logged only when it has a valid shape (else `<invalid>`), and codes and setup tokens are never logged.
+- **Setup tokens in the access log:** `SetupTokenFilter` (`src/latarnia/auth/log_filters.py`), attached to the `uvicorn.access` logger in `setup_logging` (`src/latarnia/main.py`), replaces the value of the `token` query parameter with `***`, so `GET /auth/setup?token=...` does not leak an invite link.

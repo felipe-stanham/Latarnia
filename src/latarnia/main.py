@@ -14,6 +14,7 @@ import shutil
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from latarnia.auth.log_filters import ACCESS_LOGGER, SetupTokenFilter
 from latarnia.core.config import config_manager
 from latarnia.core.redis_client import RedisHealthMonitor
 from latarnia.core.event_subscriber import AsyncStreamConsumer
@@ -43,6 +44,12 @@ def setup_logging():
             )
         ]
     )
+
+    # T-0031: uvicorn logs the full request path, so a setup link's token would
+    # land in the access log. Attach once, however often this runs.
+    access_logger = logging.getLogger(ACCESS_LOGGER)
+    if not any(isinstance(f, SetupTokenFilter) for f in access_logger.filters):
+        access_logger.addFilter(SetupTokenFilter())
 
 
 @asynccontextmanager
