@@ -32,7 +32,11 @@ from fastapi.templating import Jinja2Templates
 
 logger = logging.getLogger("latarnia.auth.routes")
 # One INFO line per login or setup attempt: who, from where, with what result.
+# Its own level, not the root logger's: prd runs at WARNING (`logging.level`), and
+# the line must still be written there, or an attack would leave no trace. The
+# record still goes to the root handlers (console, latarnia-main.log).
 audit_logger = logging.getLogger("latarnia.auth.audit")
+audit_logger.setLevel(logging.INFO)
 
 # templates/ lives at the project root: src/latarnia/auth/routes.py -> parents[3]
 PROJECT_ROOT = Path(__file__).resolve().parents[3]

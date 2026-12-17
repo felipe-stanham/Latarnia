@@ -8,8 +8,12 @@ P-0010 cap-006/007/008 (hard-delete, reactivate, re-issue setup).
 T-0031: login limit and audit line (limiter clock injected, one app, one
 `TestClient` per simulated client IP).
 
+T-0035: the audit line is written whatever the root logger's level (the tests set
+the real root level and read from a handler on the root logger).
+
 Skipped automatically when Postgres is unreachable.
 """
+import contextlib
 import logging
 import os
 import time
@@ -503,6 +507,10 @@ def _fail(ctx, ip, secret, n, username="admin"):
 
 
 def _audit_lines(caplog):
+    """The audit lines caplog holds. T-0035: the audit logger is always at INFO, so
+    caplog holds the lines of the whole test, not only those of the `at_level`
+    block: a test that asserts the exact lines calls `caplog.clear()` where its
+    window starts."""
     return [r.getMessage() for r in caplog.records if r.name == AUDIT]
 
 
@@ -690,6 +698,7 @@ def test_username_postgres_rejects_is_a_normal_failure(ctx, caplog, attempt):
     normal = _login(_at(ctx, IP_B), "nobody", code)
     client = _at(ctx, IP_A)
     with caplog.at_level(logging.INFO, logger=AUDIT):
+        caplog.clear()
         responses = [attempt(client, code) for _ in range(6)]
     assert [r.status_code for r in responses] == [401] * 5 + [429]
     assert {r.text for r in responses[:5]} == {normal.text}
@@ -721,6 +730,7 @@ def test_default_limiter_built_from_config(ctx):
 def test_audit_ok(ctx, caplog):
     user, secret, _ = _complete_first_setup(ctx)
     with caplog.at_level(logging.INFO, logger=AUDIT):
+        caplog.clear()
         r = _login(_at(ctx, "203.0.113.7"), "Admin ", _good_code(ctx, user, secret))
     assert r.status_code == 303
     assert _audit_lines(caplog) == [
@@ -735,6 +745,7 @@ def test_audit_failed_reasons(ctx, caplog):
     client = _at(ctx, "203.0.113.7")
     code = _wrong_code(secret)
     with caplog.at_level(logging.INFO, logger=AUDIT):
+        caplog.clear()
         responses = [_login(client, name, code)
                      for name in ("nobody", "ghost", "admin")]
     assert _audit_lines(caplog) == [
@@ -759,6 +770,7 @@ def test_audit_setup(ctx, caplog):
     carol = ctx["users"].get_user_by_username("carol")
     secret = ctx["totp"].get_existing_secret(carol["id"])
     with caplog.at_level(logging.INFO, logger=AUDIT):
+        caplog.clear()
         bad = at.post(f"/auth/setup?token={setup_token}",
                       data={"code": _wrong_code(secret)})
         ok = at.post(f"/auth/setup?token={setup_token}",
@@ -779,6 +791,7 @@ def test_setup_token_with_nul_is_invalid(ctx, caplog):
     _complete_first_setup(ctx)
     client = _at(ctx, IP_A)
     with caplog.at_level(logging.INFO, logger=AUDIT):
+        caplog.clear()
         shown = client.get("/auth/setup?token=a%00b")
         posted = client.post("/auth/setup?token=a%00b", data={"code": "123456"})
     for r in (shown, posted):
@@ -792,6 +805,7 @@ def test_setup_token_with_nul_is_invalid(ctx, caplog):
 def test_audit_setup_without_token_after_setup_writes_no_line(ctx, caplog):
     _complete_first_setup(ctx)
     with caplog.at_level(logging.INFO, logger=AUDIT):
+        caplog.clear()
         r = _at(ctx, IP_A).post("/auth/setup", data={"code": "123456"})
     assert r.status_code == 303 and r.headers["location"] == "/auth/login"
     assert _audit_lines(caplog) == []
@@ -800,6 +814,7 @@ def test_audit_setup_without_token_after_setup_writes_no_line(ctx, caplog):
 def test_audit_no_injection(ctx, caplog):
     _user, secret, _ = _complete_first_setup(ctx)
     with caplog.at_level(logging.INFO, logger=AUDIT):
+        caplog.clear()
         r = _login(_at(ctx, "203.0.113.7"), "x\nauth_event=login result=ok",
                    _wrong_code(secret))
     assert r.status_code == 401
@@ -817,3 +832,134 @@ def test_audit_never_logs_code(ctx, caplog):
         assert _login(_at(ctx, IP_A), "admin", code).status_code == 401
     assert _audit_lines(caplog)
     assert all(code not in r.getMessage() for r in caplog.records)
+
+
+# ------------------------------------------------------ T-0035 audit line level
+#
+# These tests set the real level of the root logger (what `logging.level` does in
+# `setup_logging()`) and read from a handler on the root logger, as the console
+# and `latarnia-main.log` handlers do. They never touch the audit logger: a
+# handler on it, or a level set on it, would pass without the fix.
+
+class _RootRecords(logging.Handler):
+    """A handler on the root logger with no level of its own."""
+
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+@contextlib.contextmanager
+def _root_at(level):
+    """The root logger at `level`, with a handler on it. State restored on exit."""
+    root = logging.getLogger()
+    handler = _RootRecords()
+    saved = root.level
+    root.addHandler(handler)
+    root.setLevel(level)
+    try:
+        yield handler
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(saved)
+
+
+def _audit_records(handler):
+    return [r for r in handler.records if r.name == AUDIT]
+
+
+def _login_attempts(ctx, user, secret):
+    """A failed, a successful and a blocked login (the blocked one after five
+    failures from IP_C). Returns the audit lines they must write, in order."""
+    failed = _login(_at(ctx, IP_A), "admin", _wrong_code(secret))
+    ok = _login(_at(ctx, IP_B), "admin", _good_code(ctx, user, secret))
+    _fail(ctx, IP_C, secret, 5)
+    blocked = _login(_at(ctx, IP_C), "admin", _good_code(ctx, user, secret))
+    assert (failed.status_code, ok.status_code, blocked.status_code) == (401, 303, 429)
+    return [
+        f"auth_event=login result=failed reason=bad_code user=admin ip={IP_A}",
+        f"auth_event=login result=ok user=admin user_id={user['id']} ip={IP_B}",
+        *[f"auth_event=login result=failed reason=bad_code user=admin ip={IP_C}"] * 5,
+        f"auth_event=login result=blocked reason=ip user=admin ip={IP_C} "
+        f"retry_after={IP_WINDOW}",
+    ]
+
+
+def _setup_link(ctx, admin_token, username):
+    """Invite `username`. Returns (setup token, TOTP secret) once the setup page
+    has been shown, which is what provisions the secret."""
+    r = ctx["client"].post("/api/auth/users", json={"username": username},
+                           cookies={COOKIE: admin_token})
+    setup_token = r.json()["setup_url"].split("token=")[1]
+    ctx["client"].cookies.clear()
+    assert _at(ctx, IP_A).get(f"/auth/setup?token={setup_token}").status_code == 200
+    user = ctx["users"].get_user_by_username(username)
+    return setup_token, ctx["totp"].get_existing_secret(user["id"])
+
+
+@pytest.mark.parametrize("level", [logging.WARNING, logging.ERROR],
+                         ids=["root-warning", "root-error"])
+def test_audit_login_lines_whatever_the_root_level(ctx, level):  # t35-001, t35-002
+    user, secret, _ = _complete_first_setup(ctx)
+    with _root_at(level) as handler:
+        want = _login_attempts(ctx, user, secret)
+    records = _audit_records(handler)
+    assert [r.getMessage() for r in records] == want
+    assert {r.levelno for r in records} == {logging.INFO}
+
+
+def test_audit_setup_lines_at_root_warning(ctx):  # t35-003
+    _admin, _secret, admin_token = _complete_first_setup(ctx)
+    setup_token, secret = _setup_link(ctx, admin_token, "carol")
+    carol = ctx["users"].get_user_by_username("carol")
+    at = _at(ctx, IP_A)
+    with _root_at(logging.WARNING) as handler:
+        invalid = at.post("/auth/setup?token=not-a-real-token", data={"code": "123456"})
+        valid = at.post(f"/auth/setup?token={setup_token}",
+                        data={"code": _code_for(secret)})
+    assert (invalid.status_code, valid.status_code) == (400, 303)
+    records = _audit_records(handler)
+    assert [r.getMessage() for r in records] == [
+        f"auth_event=setup result=failed reason=invalid_token user=- ip={IP_A}",
+        f"auth_event=setup result=ok user=carol user_id={carol['id']} ip={IP_A}",
+    ]
+    assert {r.levelno for r in records} == {logging.INFO}
+
+
+def test_audit_is_the_only_info_line_at_root_warning(ctx):  # t35-004
+    user, secret, _ = _complete_first_setup(ctx)
+
+    def other_info(handler):
+        return [r for r in handler.records if r.name.startswith("latarnia.")
+                and r.name != AUDIT and r.levelno < logging.WARNING]
+
+    with _root_at(logging.WARNING) as handler:
+        r = _login(_at(ctx, IP_A), "admin", _good_code(ctx, user, secret))
+    assert r.status_code == 303
+    assert len(_audit_records(handler)) == 1
+    assert other_info(handler) == []
+    # Control: at INFO the same login does write another INFO line
+    # ("Created session for user ..."), so the assertion above can fail.
+    with _root_at(logging.INFO) as handler:
+        _login(_at(ctx, IP_A), "admin", _good_code(ctx, user, secret))
+    assert any("Created session for user" in r.getMessage() for r in other_info(handler))
+
+
+def test_audit_lines_written_once_at_root_info(ctx):  # t35-005
+    user, secret, admin_token = _complete_first_setup(ctx)
+    setup_token, carol_secret = _setup_link(ctx, admin_token, "carol")
+    carol = ctx["users"].get_user_by_username("carol")
+    with _root_at(logging.INFO) as handler:
+        want = _login_attempts(ctx, user, secret)
+        at = _at(ctx, IP_A)
+        at.post("/auth/setup?token=not-a-real-token", data={"code": "123456"})
+        at.post(f"/auth/setup?token={setup_token}",
+                data={"code": _code_for(carol_secret)})
+    want += [
+        f"auth_event=setup result=failed reason=invalid_token user=- ip={IP_A}",
+        f"auth_event=setup result=ok user=carol user_id={carol['id']} ip={IP_A}",
+    ]
+    assert [r.getMessage() for r in _audit_records(handler)] == want

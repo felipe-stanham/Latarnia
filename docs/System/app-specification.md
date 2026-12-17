@@ -1031,9 +1031,10 @@ After the standard `/health` endpoint returns `good` or `warning`, the platform 
 
 ### Recommended Implementation
 
-Use the `mcp` Python SDK for your MCP server. Example with SSE transport:
+Use the `mcp` Python SDK for your MCP server. Example with SSE transport. `list_tools` must return `mcp_types.Tool` objects, not plain dicts: the library reads `tool.name`, so dicts fail when a client lists tools.
 
 ```python
+from mcp import types as mcp_types
 from mcp.server import Server
 from mcp.server.sse import SseServerTransport
 from starlette.applications import Starlette
@@ -1046,21 +1047,17 @@ server = Server("my-app-mcp")
 @server.list_tools()
 async def list_tools():
     return [
-        {
-            "name": "get_status",
-            "description": "Get the current status of the app",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "required": []
-            }
-        }
+        mcp_types.Tool(
+            name="get_status",
+            description="Get the current status of the app",
+            inputSchema={"type": "object", "properties": {}, "required": []},
+        )
     ]
 
 @server.call_tool()
 async def call_tool(name: str, arguments: dict):
     if name == "get_status":
-        return [{"type": "text", "text": "App is running normally"}]
+        return [mcp_types.TextContent(type="text", text="App is running normally")]
     raise ValueError(f"Unknown tool: {name}")
 
 # Create SSE transport
@@ -1130,7 +1127,8 @@ async def handle_sse(scope, receive, send):
 @mcp_server.call_tool()
 async def call_tool(name, arguments):
     if name == "add_item" and _role.get() not in DESTRUCTIVE_ROLES:
-        return [{"type": "text", "text": f"Error: role '{_role.get()}' may not add items"}]
+        return [mcp_types.TextContent(type="text",
+                text=f"Error: role '{_role.get()}' may not add items")]
     ...
 ```
 
