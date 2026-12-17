@@ -68,8 +68,8 @@ def t001():
 def t002():
     wire(make_entry())
     clean("by id", asyncio.run(main.get_app("crm", req())))
-    clean("by type", asyncio.run(main.get_apps_by_type("service")))
-    clean("by status", asyncio.run(main.get_apps_by_status("running")))
+    clean("by type", asyncio.run(main.get_apps_by_type("service", req())))
+    clean("by status", asyncio.run(main.get_apps_by_status("running", req())))
 
 
 def t003():

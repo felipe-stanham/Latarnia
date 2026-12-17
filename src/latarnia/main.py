@@ -11,7 +11,7 @@ from typing import Optional
 
 import shutil
 
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from latarnia.auth.log_filters import ACCESS_LOGGER, SetupTokenFilter
@@ -463,6 +463,106 @@ def _require_superuser(request):
     )
 
 
+def _app_access_headers(request: Request, app_name: str) -> dict:
+    """Resolve the caller's access to an App and return its identity headers.
+
+    Machine Token (JWT claims on the request): a superuser token has role `full`;
+    otherwise the token's scope decides and `none` raises 403. Browser session:
+    no session raises 401 (it vanished after the middleware gate — fail closed);
+    a superuser has role `full`; otherwise the RoleStore decides and `none`
+    raises 403. The returned dict carries the same `X-Latarnia-*` headers Caddy
+    sends to the App for its web UI.
+    """
+    claims = getattr(request.state, "jwt_claims", None)
+    if claims is not None:
+        is_super = bool(claims.get("super"))
+        user_id = claims.get("sub")
+        if is_super:
+            role = "full"
+        else:
+            role = claims.get("apps", {}).get(app_name, "none")
+            if role == "none":
+                raise HTTPException(status_code=403, detail="Token not scoped to this app")
+    else:
+        user = _session_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        is_super = bool(user["is_superuser"])
+        user_id = user["id"]
+        if is_super:
+            role = "full"
+        else:
+            role = role_store.get_role(user["id"], app_name)
+            if role == "none":
+                raise HTTPException(status_code=403, detail="No access to this app")
+    return {
+        H_USER: str(user_id),
+        H_ROLE: role,
+        H_SUPER: "true" if is_super else "false",
+    }
+
+
+def require_superuser_access(request: Request) -> None:
+    """Route dependency: 403 unless the caller is a Superuser (T-0032).
+
+    Used in the route decorator, so it runs before the handler and its 403
+    cannot be turned into a 500 by the handler's own `except Exception`.
+    """
+    _require_superuser(request)
+
+
+def require_app_access(app_id: str, request: Request) -> str:
+    """Route dependency: the caller's role on `app_id` must not be `none` (T-0032).
+
+    404 when the App is not registered (as `GET /api/apps/{app_id}` does), then
+    401/403 from `_app_access_headers`. Returns the caller's role; a Superuser,
+    or a Machine Token with `super`, counts as `full`.
+    """
+    app_entry = app_manager.registry.get_app(app_id)
+    if not app_entry:
+        raise HTTPException(status_code=404, detail=f"App {app_id} not found")
+    return _app_access_headers(request, app_entry.name)[H_ROLE]
+
+
+def require_app_full(app_id: str, request: Request) -> None:
+    """Route dependency: the caller must hold role `full` on `app_id` (T-0032)."""
+    if require_app_access(app_id, request) != "full":
+        raise HTTPException(status_code=403, detail="Role 'full' required on this app")
+
+
+def _visible_app_ids(request: Request) -> Optional[set]:
+    """The caller's view of the registered Apps, shared by every listing (T-0032).
+
+    Returns None for a Superuser (and a Machine Token with `super`): they see
+    everything, including an entry whose App is no longer registered. Everyone
+    else gets the set of `app_id`s of registered Apps where their role is not
+    `none`. Raises 401 when neither a Machine Token nor a session resolves: the
+    middleware already gated the route, so this is the session-vanished window.
+    """
+    claims = getattr(request.state, "jwt_claims", None)
+    if claims is not None:
+        if claims.get("super"):
+            return None
+        roles = claims.get("apps", {})
+    else:
+        user = _session_user(request)
+        if user is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        if user["is_superuser"]:
+            return None
+        # One query for all Apps: every query opens a new Postgres connection.
+        roles = role_store.get_all_roles(user["id"])
+    return {
+        app_entry.app_id for app_entry in app_manager.registry.get_all_apps()
+        if roles.get(app_entry.name, "none") != "none"
+    }
+
+
+def _in_view(visible: Optional[set], app_id: str) -> bool:
+    """Whether a listing entry for `app_id` is returned (`visible` from `_visible_app_ids`)."""
+    return visible is None or app_id in visible
+
+
 # Create FastAPI app
 app = FastAPI(
     title="Latarnia",
@@ -595,7 +695,7 @@ async def health_check():
         )
 
 
-@app.get("/api/system/metrics")
+@app.get("/api/system/metrics", dependencies=[Depends(require_superuser_access)])
 async def get_system_metrics():
     """Get detailed system metrics"""
     try:
@@ -604,7 +704,7 @@ async def get_system_metrics():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/system/redis")
+@app.get("/api/system/redis", dependencies=[Depends(require_superuser_access)])
 async def get_redis_metrics():
     """Get Redis metrics and status"""
     try:
@@ -613,7 +713,7 @@ async def get_redis_metrics():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/system/postgres")
+@app.get("/api/system/postgres", dependencies=[Depends(require_superuser_access)])
 async def get_postgres_metrics():
     """Get Postgres connectivity status"""
     try:
@@ -622,7 +722,7 @@ async def get_postgres_metrics():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/config")
+@app.get("/api/config", dependencies=[Depends(require_superuser_access)])
 async def get_config():
     """Get current configuration (sanitized)"""
     try:
@@ -661,7 +761,7 @@ async def get_config():
 
 # App Management API Endpoints
 
-@app.post("/api/apps/discover")
+@app.post("/api/apps/discover", dependencies=[Depends(require_superuser_access)])
 async def discover_apps():
     """Discover new applications and clean up orphaned ones."""
     try:
@@ -683,34 +783,19 @@ async def discover_apps():
 async def get_all_apps(request: Request):
     """Get registered apps with combined systemd+/health status.
 
-    Role-scoped (P-0008 cap-015): when a browser session is present, a
-    non-superuser only sees apps where their role for that app is not `none`,
-    so dashboard tiles are filtered server-side before the client renders them.
-    Superusers (and, in dev, unauthenticated direct access) see all apps.
-    Machine-token (JWT) scoping is layered on in Scope 4.
-
-    Security invariant: the `user=None` (unauthenticated) branch returns all
-    apps. This is safe only because in prod ufw blocks port 8000 and Caddy's
-    forward_auth guarantees an authenticated session reaches this endpoint;
-    direct unauthenticated access is a dev-only convenience.
+    Role-scoped (P-0008 cap-015, T-0032): a Superuser sees every App; anyone
+    else (browser session or Machine Token) only the Apps where their role is
+    not `none`, so dashboard tiles are filtered server-side before the client
+    renders them. With no session and no token the answer is 401.
     """
     try:
-        claims = getattr(request.state, "jwt_claims", None)
-        user = _session_user(request)
         # The middleware already gated this route; if neither identity resolves
-        # now (e.g. session revoked in the TOCTOU window), fail closed.
-        if claims is None and user is None:
-            raise HTTPException(status_code=401, detail="Authentication required")
+        # now (e.g. session revoked in the TOCTOU window), the helper fails closed.
+        visible = _visible_app_ids(request)
         apps = app_manager.registry.get_all_apps()
         payload = []
         for app_entry in apps:
-            if claims is not None:
-                # Machine token: super sees all; otherwise scoped to the apps
-                # named in its JWT claim.
-                if not claims.get("super") and \
-                        claims.get("apps", {}).get(app_entry.name, "none") == "none":
-                    continue
-            elif not role_store.is_visible(user, app_entry.name):
+            if not _in_view(visible, app_entry.app_id):
                 continue
             entry = app_entry.to_dict()
             combined = health_monitor.get_overall_status(app_entry.app_id)
@@ -725,45 +810,6 @@ async def get_all_apps(request: Request):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-
-def _app_access_headers(request: Request, app_name: str) -> dict:
-    """Resolve the caller's access to an App and return its identity headers.
-
-    Machine Token (JWT claims on the request): a superuser token has role `full`;
-    otherwise the token's scope decides and `none` raises 403. Browser session:
-    no session raises 401 (it vanished after the middleware gate — fail closed);
-    a superuser has role `full`; otherwise the RoleStore decides and `none`
-    raises 403. The returned dict carries the same `X-Latarnia-*` headers Caddy
-    sends to the App for its web UI.
-    """
-    claims = getattr(request.state, "jwt_claims", None)
-    if claims is not None:
-        is_super = bool(claims.get("super"))
-        user_id = claims.get("sub")
-        if is_super:
-            role = "full"
-        else:
-            role = claims.get("apps", {}).get(app_name, "none")
-            if role == "none":
-                raise HTTPException(status_code=403, detail="Token not scoped to this app")
-    else:
-        user = _session_user(request)
-        if user is None:
-            raise HTTPException(status_code=401, detail="Authentication required")
-        is_super = bool(user["is_superuser"])
-        user_id = user["id"]
-        if is_super:
-            role = "full"
-        else:
-            role = role_store.get_role(user["id"], app_name)
-            if role == "none":
-                raise HTTPException(status_code=403, detail="No access to this app")
-    return {
-        H_USER: str(user_id),
-        H_ROLE: role,
-        H_SUPER: "true" if is_super else "false",
-    }
 
 
 @app.get("/api/apps/{app_id}")
@@ -788,15 +834,19 @@ async def get_app(app_id: str, request: Request):
 
 
 @app.get("/api/apps/type/{app_type}")
-async def get_apps_by_type(app_type: str):
-    """Get applications by type (service or streamlit)"""
+async def get_apps_by_type(app_type: str, request: Request):
+    """Get applications by type (service or streamlit), limited to the caller's visible Apps"""
+    visible = _visible_app_ids(request)
     try:
         from .managers.app_manager import AppType
         
         if app_type not in [AppType.SERVICE, AppType.STREAMLIT]:
             raise HTTPException(status_code=400, detail=f"Invalid app type: {app_type}")
         
-        apps = app_manager.registry.get_apps_by_type(AppType(app_type))
+        apps = [
+            a for a in app_manager.registry.get_apps_by_type(AppType(app_type))
+            if _in_view(visible, a.app_id)
+        ]
         return {
             "apps": [app.to_dict() for app in apps],
             "type": app_type,
@@ -809,8 +859,9 @@ async def get_apps_by_type(app_type: str):
 
 
 @app.get("/api/apps/status/{status}")
-async def get_apps_by_status(status: str):
-    """Get applications by status"""
+async def get_apps_by_status(status: str, request: Request):
+    """Get applications by status, limited to the caller's visible Apps"""
+    visible = _visible_app_ids(request)
     try:
         from .managers.app_manager import AppStatus
         
@@ -818,7 +869,10 @@ async def get_apps_by_status(status: str):
         if status not in valid_statuses:
             raise HTTPException(status_code=400, detail=f"Invalid status: {status}. Valid statuses: {valid_statuses}")
         
-        apps = app_manager.registry.get_apps_by_status(AppStatus(status))
+        apps = [
+            a for a in app_manager.registry.get_apps_by_status(AppStatus(status))
+            if _in_view(visible, a.app_id)
+        ]
         return {
             "apps": [app.to_dict() for app in apps],
             "status": status,
@@ -830,7 +884,7 @@ async def get_apps_by_status(status: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/apps/{app_id}/prepare")
+@app.post("/api/apps/{app_id}/prepare", dependencies=[Depends(require_superuser_access)])
 async def prepare_app(app_id: str):
     """Prepare an application (install dependencies, run setup)"""
     try:
@@ -860,7 +914,7 @@ async def prepare_app(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.delete("/api/apps/{app_id}")
+@app.delete("/api/apps/{app_id}", dependencies=[Depends(require_superuser_access)])
 async def delete_app(app_id: str, delete_folder: bool = False):
     """Stop, remove systemd unit, release ports, unregister, and optionally delete folder.
 
@@ -923,7 +977,7 @@ async def delete_app(app_id: str, delete_folder: bool = False):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/apps/statistics")
+@app.get("/api/apps/statistics", dependencies=[Depends(require_superuser_access)])
 async def get_app_statistics():
     """Get application statistics"""
     try:
@@ -935,7 +989,7 @@ async def get_app_statistics():
 
 # Port Management API Endpoints
 
-@app.get("/api/ports")
+@app.get("/api/ports", dependencies=[Depends(require_superuser_access)])
 async def get_port_allocations():
     """Get all port allocations"""
     try:
@@ -948,7 +1002,7 @@ async def get_port_allocations():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/ports/available")
+@app.get("/api/ports/available", dependencies=[Depends(require_superuser_access)])
 async def get_available_ports():
     """Get available ports"""
     try:
@@ -961,7 +1015,7 @@ async def get_available_ports():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/ports/statistics")
+@app.get("/api/ports/statistics", dependencies=[Depends(require_superuser_access)])
 async def get_port_statistics():
     """Get port allocation statistics"""
     try:
@@ -974,7 +1028,7 @@ async def get_port_statistics():
 
 # Service Management API Endpoints
 
-@app.post("/api/services/{app_id}/create")
+@app.post("/api/services/{app_id}/create", dependencies=[Depends(require_superuser_access)])
 async def create_service(app_id: str):
     """Create systemd service file for an app"""
     try:
@@ -988,7 +1042,7 @@ async def create_service(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/services/{app_id}/start")
+@app.post("/api/services/{app_id}/start", dependencies=[Depends(require_app_full)])
 async def start_service(app_id: str):
     """Start systemd service for an app"""
     try:
@@ -1015,7 +1069,7 @@ async def start_service(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/services/{app_id}/stop")
+@app.post("/api/services/{app_id}/stop", dependencies=[Depends(require_app_full)])
 async def stop_service(app_id: str):
     """Stop systemd service for an app"""
     try:
@@ -1032,7 +1086,7 @@ async def stop_service(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/services/{app_id}/restart")
+@app.post("/api/services/{app_id}/restart", dependencies=[Depends(require_app_full)])
 async def restart_service(app_id: str):
     """Restart systemd service for an app"""
     try:
@@ -1059,7 +1113,7 @@ async def restart_service(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/services/{app_id}/status")
+@app.get("/api/services/{app_id}/status", dependencies=[Depends(require_app_access)])
 async def get_service_status(app_id: str):
     """Get detailed service status for an app"""
     try:
@@ -1073,7 +1127,7 @@ async def get_service_status(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/services/{app_id}/logs")
+@app.get("/api/services/{app_id}/logs", dependencies=[Depends(require_app_full)])
 async def get_service_logs(app_id: str, lines: int = 50):
     """Get recent service logs for an app (systemd-based)"""
     try:
@@ -1084,7 +1138,7 @@ async def get_service_logs(app_id: str, lines: int = 50):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/apps/{app_id}/logs")
+@app.get("/api/apps/{app_id}/logs", dependencies=[Depends(require_app_full)])
 async def get_app_logs(app_id: str, lines: int = 100):
     """Get recent logs for an app.
 
@@ -1300,7 +1354,7 @@ async def activity_websocket(websocket: WebSocket):
         event_subscriber.ws_manager.disconnect(websocket)
 
 
-@app.post("/api/services/{app_id}/enable")
+@app.post("/api/services/{app_id}/enable", dependencies=[Depends(require_superuser_access)])
 async def enable_service(app_id: str):
     """Enable service to start automatically"""
     try:
@@ -1314,7 +1368,7 @@ async def enable_service(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/services/{app_id}/disable")
+@app.post("/api/services/{app_id}/disable", dependencies=[Depends(require_superuser_access)])
 async def disable_service(app_id: str):
     """Disable service from starting automatically"""
     try:
@@ -1328,7 +1382,7 @@ async def disable_service(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.delete("/api/services/{app_id}")
+@app.delete("/api/services/{app_id}", dependencies=[Depends(require_superuser_access)])
 async def remove_service(app_id: str):
     """Remove service file and stop service"""
     try:
@@ -1343,17 +1397,21 @@ async def remove_service(app_id: str):
 
 
 @app.get("/api/services")
-async def get_all_service_statuses():
-    """Get status for all managed services"""
+async def get_all_service_statuses(request: Request):
+    """Get status for the managed services of the caller's visible Apps"""
+    visible = _visible_app_ids(request)
     try:
         statuses = service_manager.get_all_service_statuses()
-        return {"success": True, "data": {app_id: status.to_dict() for app_id, status in statuses.items()}}
+        return {"success": True, "data": {
+            app_id: status.to_dict() for app_id, status in statuses.items()
+            if _in_view(visible, app_id)
+        }}
     except Exception as e:
         logger.error(f"Failed to get all service statuses: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/services/statistics")
+@app.get("/api/services/statistics", dependencies=[Depends(require_superuser_access)])
 async def get_service_statistics():
     """Get service management statistics"""
     try:
@@ -1366,7 +1424,7 @@ async def get_service_statistics():
 
 # Health Monitoring API Endpoints
 
-@app.post("/api/health/start")
+@app.post("/api/health/start", dependencies=[Depends(require_superuser_access)])
 async def start_health_monitoring():
     """Start health monitoring system"""
     try:
@@ -1377,7 +1435,7 @@ async def start_health_monitoring():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/health/stop")
+@app.post("/api/health/stop", dependencies=[Depends(require_superuser_access)])
 async def stop_health_monitoring():
     """Stop health monitoring system"""
     try:
@@ -1394,17 +1452,21 @@ async def stop_health_monitoring():
 # with app_id="status" and returns a misleading 404/500.
 
 @app.get("/api/health")
-async def get_all_health_statuses():
-    """Get health status for all monitored apps"""
+async def get_all_health_statuses(request: Request):
+    """Get health status for the monitored Apps the caller can see"""
+    visible = _visible_app_ids(request)
     try:
         statuses = health_monitor.get_all_health_statuses()
-        return {"success": True, "data": {app_id: status.to_dict() for app_id, status in statuses.items()}}
+        return {"success": True, "data": {
+            app_id: status.to_dict() for app_id, status in statuses.items()
+            if _in_view(visible, app_id)
+        }}
     except Exception as e:
         logger.error(f"Failed to get all health statuses: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/health/status")
+@app.get("/api/health/status", dependencies=[Depends(require_superuser_access)])
 async def get_health_monitoring_status():
     """Get health monitoring system status"""
     try:
@@ -1415,7 +1477,7 @@ async def get_health_monitoring_status():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/health/statistics")
+@app.get("/api/health/statistics", dependencies=[Depends(require_superuser_access)])
 async def get_health_statistics():
     """Get health monitoring statistics"""
     try:
@@ -1426,7 +1488,7 @@ async def get_health_statistics():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.put("/api/health/config")
+@app.put("/api/health/config", dependencies=[Depends(require_superuser_access)])
 async def update_health_config(config: dict):
     """Update health monitoring configuration"""
     try:
@@ -1437,7 +1499,7 @@ async def update_health_config(config: dict):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/health/{app_id}")
+@app.get("/api/health/{app_id}", dependencies=[Depends(require_app_access)])
 async def get_app_health(app_id: str):
     """Get health status for a specific app"""
     try:
@@ -1455,7 +1517,7 @@ async def get_app_health(app_id: str):
 # P-0006: Secret listing endpoint. Returns names + mtime + consuming apps;
 # NEVER values. Listing is read-only — to set/rotate, the operator edits
 # /opt/latarnia/{env}/secrets.env directly with $EDITOR.
-@app.get("/api/secrets")
+@app.get("/api/secrets", dependencies=[Depends(require_superuser_access)])
 async def list_secrets():
     """List declared secret names + metadata. No values."""
     try:
@@ -1469,7 +1531,7 @@ async def list_secrets():
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/ports/cleanup")
+@app.post("/api/ports/cleanup", dependencies=[Depends(require_superuser_access)])
 async def cleanup_stale_ports():
     """Clean up stale port allocations"""
     try:
@@ -1591,7 +1653,7 @@ async def get_app_ui_resource_detail(app_id: str, resource: str, item_id: str, r
 
 # Process Management Endpoints (macOS compatible)
 
-@app.post("/api/apps/{app_id}/process/start")
+@app.post("/api/apps/{app_id}/process/start", dependencies=[Depends(require_app_full)])
 async def start_app_process(app_id: str):
     """Start an app via the launcher chosen by pick_launcher (systemd on Linux, subprocess on macOS)."""
     try:
@@ -1630,7 +1692,7 @@ async def start_app_process(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/apps/{app_id}/process/stop")
+@app.post("/api/apps/{app_id}/process/stop", dependencies=[Depends(require_app_full)])
 async def stop_app_process(app_id: str):
     """Stop an app via the launcher chosen by pick_launcher."""
     try:
@@ -1660,7 +1722,7 @@ async def stop_app_process(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/apps/{app_id}/process/restart")
+@app.post("/api/apps/{app_id}/process/restart", dependencies=[Depends(require_app_full)])
 async def restart_app_process(app_id: str):
     """Restart an app via the launcher chosen by pick_launcher."""
     try:
@@ -1699,7 +1761,7 @@ async def restart_app_process(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/apps/{app_id}/process/info")
+@app.get("/api/apps/{app_id}/process/info", dependencies=[Depends(require_app_access)])
 async def get_app_process_info(app_id: str):
     """Get detailed process information including uptime.
 
@@ -1756,7 +1818,7 @@ async def restart_latarnia(request: Request):
 
 # Streamlit App Management Endpoints
 
-@app.post("/api/apps/{app_id}/streamlit/launch")
+@app.post("/api/apps/{app_id}/streamlit/launch", dependencies=[Depends(require_app_full)])
 async def launch_streamlit_app(app_id: str):
     """Launch a Streamlit app (or return existing instance)"""
     try:
@@ -1781,7 +1843,7 @@ async def launch_streamlit_app(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/apps/{app_id}/streamlit/stop")
+@app.post("/api/apps/{app_id}/streamlit/stop", dependencies=[Depends(require_app_full)])
 async def stop_streamlit_app(app_id: str):
     """Stop a running Streamlit app"""
     try:
@@ -1799,7 +1861,7 @@ async def stop_streamlit_app(app_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/apps/{app_id}/streamlit/touch")
+@app.post("/api/apps/{app_id}/streamlit/touch", dependencies=[Depends(require_app_full)])
 async def touch_streamlit_app(app_id: str):
     """Update last accessed time for a Streamlit app (extends TTL)"""
     try:
@@ -1811,10 +1873,14 @@ async def touch_streamlit_app(app_id: str):
 
 
 @app.get("/api/streamlit/running")
-async def get_running_streamlit_apps():
-    """Get list of currently running Streamlit apps"""
+async def get_running_streamlit_apps(request: Request):
+    """Get the running Streamlit apps the caller can see"""
+    visible = _visible_app_ids(request)
     try:
-        return streamlit_manager.get_running_apps()
+        return {
+            app_id: info for app_id, info in streamlit_manager.get_running_apps().items()
+            if _in_view(visible, app_id)
+        }
     except Exception as e:
         logger.error(f"Failed to get running Streamlit apps: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1822,7 +1888,7 @@ async def get_running_streamlit_apps():
 
 # MCP Gateway API Endpoints
 
-@app.get("/api/mcp/status")
+@app.get("/api/mcp/status", dependencies=[Depends(require_superuser_access)])
 async def get_mcp_status():
     """Get MCP gateway status"""
     if not mcp_gateway:
@@ -1835,12 +1901,16 @@ async def get_mcp_status():
 
 
 @app.get("/api/mcp/tools")
-async def get_mcp_tools():
-    """Get all registered MCP tools across apps"""
+async def get_mcp_tools(request: Request):
+    """Get the registered MCP tools of the Apps the caller can see"""
+    visible = _visible_app_ids(request)
     if not mcp_gateway:
         return {"success": True, "data": {"tools": {}, "count": 0}}
     try:
-        tools = mcp_gateway.get_tool_index()
+        tools = {
+            name: entry for name, entry in mcp_gateway.get_tool_index().items()
+            if _in_view(visible, entry["app_id"])
+        }
         return {"success": True, "data": {"tools": tools, "count": len(tools)}}
     except Exception as e:
         logger.error(f"Failed to get MCP tools: {e}")

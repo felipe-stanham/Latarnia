@@ -204,7 +204,7 @@ erDiagram
 - `users.username`: normalization happens at a single boundary — `normalize_username()` in `src/latarnia/auth/users.py`, called from both `UserStore.create_user` and `UserStore.get_user_by_username`. Every read and every write is folded to lowercase there, so `routes.py` and `USERNAME_RE` are unchanged; mixed-case input is normalized rather than rejected.
 - `user_credentials.credential_data`: for TOTP, contains `{"totp_secret_enc": "<base64-nonce+ciphertext>", "last_totp_window": <int>}` (`last_totp_window` is the last accepted TOTP time window, for replay protection). The TOTP secret is encrypted with AES-256-GCM using `LATARNIA_TOTP_ENC_KEY` from `secrets.env`. Nonce is prepended to ciphertext.
 - `sessions.token_hash`: cookie value is a random UUIDv4 never persisted; only its SHA-256 hash is stored.
-- `app_roles.role` enum: `none`, `webUI-low`, `webUI-med`, `webUI-full`, `full`. Default effective role when no row exists: `none`. `full` is the only role granting REST API access.
+- `app_roles.role` enum: `none`, `webUI-low`, `webUI-med`, `webUI-full`, `full`. Default effective role when no row exists: `none`. `full` is the only role that may control an App (start, stop, restart, logs) over the REST API; every role except `none` may read its status. The rule is stated once in [architecture.md](architecture.md), "API route access".
 - `machine_tokens`: JWT claims carry `sub` (user_id), `iat`, `jti` (random, unique per token so `token_hash` never collides — T-0022), `exp`, `apps` (copy of `app_scope`), `super` (bool). The claims are the token's ceiling: `MachineTokenStore.authorize()` caps `apps` and `super` at the owner's current role on every use and rejects the token if the owner is missing or inactive. Revocation check is a DB lookup on every API call. `revoked_at` is set on individual revocation, on user deactivation (`deactivate_user`), and on re-issue (`reissue_setup_token`); reactivation does NOT clear it.
 - `app_roles.granted_by` and `machine_tokens.granted_by`: `ON DELETE SET NULL` (migration 006) — rows survive the deletion of the granting Superuser with `granted_by = NULL`.
 
@@ -366,7 +366,7 @@ latarnia:streams:{declared_name}   # Stream key (e.g. latarnia:streams:crm.conta
 ### Log Management
 - **Platform log**: plain `FileHandler` (`latarnia-main.log`) plus stdout, no rotation
 - **Service Apps on Linux**: journald; elsewhere a redirect file per App (see Logs above)
-- **Access**: `GET /api/apps/{id}/logs` reads the relevant source
+- **Access**: `GET /api/apps/{id}/logs` reads the relevant source; the caller needs role `full` on that App (a Superuser always has it)
 
 ## Data Migration Strategy
 

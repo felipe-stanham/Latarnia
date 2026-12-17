@@ -19,6 +19,7 @@ Latarnia is a self-hosted platform for exposing Apps. An App is a folder with a 
 - Environment port isolation (homeserver multi-env): each env's `config/config.json` sets its own non-overlapping ranges
 
 - Production deployment path: `/opt/latarnia/`
+- Every `/api/*` route checks the caller's role, not only that the caller is logged in. The rule and what to do when adding a route: `docs/System/architecture.md`, "API route access"; `tests/unit/test_api_route_access.py` fails on a route without a check.
 - All apps must provide a `latarnia.json` manifest and `requirements.txt`
 - App specification details in `docs/System/app-specification.md`
 
