@@ -10,8 +10,8 @@ const assert = require('assert');
 const [base, session] = process.argv.slice(2);
 const src = fs.readFileSync(path.resolve(__dirname, '..', '..', 'templates/dashboard.html'), 'utf8');
 
-function extract(name) {
-  const start = src.indexOf(`async function ${name}(`);
+function extract(name, kind = 'async function') {
+  const start = src.indexOf(`${kind} ${name}(`);
   if (start < 0) throw new Error(`function ${name} not found`);
   const i = src.indexOf('{', src.indexOf(')', start));
   let depth = 0;
@@ -41,12 +41,13 @@ function extract(name) {
   const grid = { querySelectorAll: () => slots };
   const ctx = vm.createContext({
     console, encodeURIComponent, Promise,
-    esc: (s) => s,
     fetch: (url, opts) => fetch(base + url, { ...hdr, ...(opts || {}) }),
   });
+  // The tile code builds its markup with the dashboard's html`...` tag (T-0033).
+  vm.runInContext(['esc', 'raw', 'html'].map((n) => extract(n, 'function')).join('\n'), ctx);
   vm.runInContext(extract('loadApiDocsButtons'), ctx);
   await ctx.loadApiDocsButtons(grid);
-  const byApp = Object.fromEntries(slots.map(s => [s.dataset.app, s.innerHTML]));
+  const byApp = Object.fromEntries(slots.map(s => [s.dataset.app, String(s.innerHTML)]));   // innerHTML is set to an html result
   for (const [a, h] of Object.entries(byApp)) console.log(`  tile ${a}: ${h || '(no docs buttons)'}`);
   const full = byApp['example_full_app'];
   assert(full, 'example_full_app not rendered');

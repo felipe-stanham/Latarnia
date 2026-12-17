@@ -174,6 +174,8 @@ An App's API docs are platform pages, never part of the App's own URL space. The
 - Returns array of available resource names
 - Each resource must have corresponding REST API endpoint
 - Resource names should be plural nouns
+- A resource name or item id must not be empty, `.`, `..` or contain `/`: the platform answers 404 without calling your App
+- Everything your App returns (keys, values, ids, names) is shown as text: the platform escapes it, so HTML in a value is displayed, not rendered
 
 ### REST API Endpoints (Optional)
 
@@ -1405,6 +1407,7 @@ Apps with `has_web_ui: true` serve their own HTTP-based web UI on their assigned
 - Serve HTML on `GET /` (the web UI root)
 - All assets (CSS, JS, images) must use relative paths (not absolute `/` paths)
 - The app does NOT know about the `/apps/{app_name}/` prefix — the platform strips it
+- The web UI shares the platform's origin, so a script in it runs with the viewer's session: the app must escape everything it renders
 
 ### Platform Behavior
 - `GET /apps/crm/dashboard` → proxied to `http://localhost:{port}/dashboard`

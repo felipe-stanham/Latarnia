@@ -113,15 +113,21 @@ def _client_ip(request: Request) -> str:
 def resolve_session_user(request, session_store, user_store, cookie_name):
     """Single source of truth for cookie-based current-user resolution.
 
-    Returns the user row or None. Used by the auth router and by the platform's
-    own role-scoped endpoints (e.g. /api/apps) so the two never diverge — Scope
-    4's JWT support augments this one function.
+    Returns the user row, or None when the cookie holds no valid session, the
+    user no longer exists, or the user is not active (T-0033: a user deactivated
+    any other way than through the platform keeps no session; `/auth/verify`
+    and `/ws/activity` make the same check). Used by the auth router and by the
+    platform's own role-scoped endpoints (e.g. /api/apps) so the two never
+    diverge — Scope 4's JWT support augments this one function.
     """
     token = request.cookies.get(cookie_name)
     uid = session_store.validate_session(token)
     if not uid:
         return None
-    return user_store.get_user_by_id(uid)
+    user = user_store.get_user_by_id(uid)
+    if not user or not user["is_active"]:
+        return None
+    return user
 
 
 def require_superuser(request, *, session_store, user_store, cookie_name):
