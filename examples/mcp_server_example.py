@@ -27,6 +27,7 @@ from datetime import datetime
 
 import uvicorn
 from fastapi import FastAPI
+from mcp import types as mcp_types
 from mcp.server import Server
 from mcp.server.sse import SseServerTransport
 from starlette.applications import Starlette
@@ -53,19 +54,15 @@ mcp_server = Server("example-mcp-app")
 async def list_tools():
     """Return the list of tools this app provides via MCP."""
     return [
-        {
-            "name": "get_time",
-            "description": "Return the current server time in ISO-8601 format",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "required": [],
-            },
-        },
-        {
-            "name": "echo",
-            "description": "Echo back the provided message",
-            "inputSchema": {
+        mcp_types.Tool(
+            name="get_time",
+            description="Return the current server time in ISO-8601 format",
+            inputSchema={"type": "object", "properties": {}, "required": []},
+        ),
+        mcp_types.Tool(
+            name="echo",
+            description="Echo back the provided message",
+            inputSchema={
                 "type": "object",
                 "properties": {
                     "message": {
@@ -75,7 +72,7 @@ async def list_tools():
                 },
                 "required": ["message"],
             },
-        },
+        ),
     ]
 
 
@@ -83,11 +80,11 @@ async def list_tools():
 async def call_tool(name: str, arguments: dict):
     """Execute a tool invocation."""
     if name == "get_time":
-        return [{"type": "text", "text": datetime.now().isoformat()}]
+        return [mcp_types.TextContent(type="text", text=datetime.now().isoformat())]
 
     if name == "echo":
         message = arguments.get("message", "")
-        return [{"type": "text", "text": f"Echo: {message}"}]
+        return [mcp_types.TextContent(type="text", text=f"Echo: {message}")]
 
     raise ValueError(f"Unknown tool: {name}")
 
