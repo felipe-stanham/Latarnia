@@ -439,8 +439,8 @@
             ${buildStatusReasons(app)}
             <p class="mb-2"><small class="text-muted">Version: ${app.version}</small></p>
             <div class="mt-auto d-flex gap-2 flex-wrap">
-              <button class="btn btn-sm btn-primary" onclick="launchStreamlitApp('${app.app_id}', '${app.name}')">🚀 Launch</button>
-              <button class="btn btn-sm btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>
+              ${canManageApp(app.name) ? `<button class="btn btn-sm btn-primary" onclick="launchStreamlitApp('${app.app_id}', '${app.name}')">🚀 Launch</button>
+              <button class="btn btn-sm btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>` : ''}
               <button class="btn btn-sm btn-outline-primary" onclick="viewAppDetails('${app.app_id}')">Details</button>
             </div>
           </div>
@@ -478,7 +478,7 @@
               ${hasWebUI ? `<a class="btn btn-sm btn-primary" href="/apps/${app.name}/" target="_blank">Web UI</a>` : ''}
               ${hasLegacyUI ? `<button class="btn btn-sm btn-primary" onclick="viewServiceUI('${app.app_id}', '${app.name}')">View UI</button>` : ''}
               ${app.runtime_info?.assigned_port ? `<span class="hh-api-docs" data-app="${esc(app.name)}" style="display:contents"></span>` : ''}
-              <button class="btn btn-sm btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>
+              ${canManageApp(app.name) ? `<button class="btn btn-sm btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>` : ''}
               <button class="btn btn-sm btn-outline-primary" onclick="viewAppDetails('${app.app_id}')">Details</button>
             </div>
           </div>
@@ -677,10 +677,10 @@
           </div>` : ''}
 
           <div class="col-12 d-flex justify-content-between align-items-center flex-wrap gap-2">
-            <button class="btn btn-outline-danger" onclick="deleteApp('${app.app_id}', '${app.name}')">Delete App</button>
-            <div class="d-flex gap-2 flex-wrap justify-content-end">
-              <button class="btn btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>
-              ${app.type === 'streamlit' ? `
+            ${isSuper ? `<button class="btn btn-outline-danger" onclick="deleteApp('${app.app_id}', '${app.name}')">Delete App</button>` : ''}
+            <div class="d-flex gap-2 flex-wrap justify-content-end ms-auto">
+              ${canManageApp(app.name) ? `<button class="btn btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>` : ''}
+              ${app.type === 'streamlit' && canManageApp(app.name) ? `
                 <button class="btn btn-primary" onclick="launchStreamlitApp('${app.app_id}', '${app.name}')">🚀 Launch Streamlit</button>
               ` : ''}
               ${app.manifest?.config?.has_web_ui ? `
@@ -689,7 +689,7 @@
               ${app.type === 'service' && app.manifest?.config?.has_UI ? `
                 <button class="btn btn-outline-primary" onclick="viewServiceUI('${app.app_id}', '${app.name}')">View UI</button>
               ` : ''}
-              ${app.type === 'service' ? `
+              ${app.type === 'service' && canManageApp(app.name) ? `
                 <button class="btn btn-outline-success" onclick="startApp('${app.app_id}')">Start</button>
                 <button class="btn btn-outline-warning" onclick="stopApp('${app.app_id}')">Stop</button>
                 <button class="btn btn-outline-info" onclick="restartApp('${app.app_id}')">Restart</button>
@@ -1196,6 +1196,12 @@
       document.getElementById("hh-api-tokens-btn").style.display = "none";
       document.getElementById("hh-users-roles-btn").style.display = "none";
     }
+  }
+
+  // T-0032: View Logs, Start, Stop, Restart and Launch need role `full` on the
+  // App (or Superuser), as the API enforces; Delete App is Superuser-only.
+  function canManageApp(appName) {
+    return isSuper || roleMap[appName] === "full";
   }
 
   function roleBadgeHtml(appName) {

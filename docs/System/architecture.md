@@ -210,7 +210,7 @@ graph TB
   - Skip unhealthy apps on tool calls (return error immediately)
   - Sync tool index on app start and stop (the version-bump hook `on_app_version_bump` exists but is not called — T-0029; startup sync misses Apps not yet marked healthy — T-0028)
   - Enforce backward compatibility on version bumps (set-difference check; reject and stop app on violation)
-  - Expose `GET /api/mcp/status` and `GET /api/mcp/tools` REST endpoints
+  - Expose `GET /api/mcp/status` (Superuser only) and `GET /api/mcp/tools` (lists only the tools of Apps the caller can see) REST endpoints; see "API route access" under Security
 
 ### 9. DB Provisioner
 - **Purpose**: Provision per-app Postgres databases for apps with `database: true` in their manifest. Apps never touch superuser; the platform handles role + DB creation, privilege grants, and migration execution.
@@ -234,7 +234,7 @@ graph TB
 - **Linux injection**: generated systemd unit references the per-app file via `EnvironmentFile=-/opt/latarnia/{env}/secrets/{app_id}.env` (leading `-` = ignore-if-missing).
 - **Darwin injection**: filtered key/value map merged into `subprocess.Popen(env=...)`; no file written.
 - **Refuse-to-start gate**: runs before port allocation in both launchers. On missing key, sets `app.runtime_info.error_message = "missing required secret: <name>"`, marks app `ERROR`, returns `False`. Surfaces as `overall_status: red` via the existing P-0005 cap-005 plumbing — no new fields.
-- **REST**: `GET /api/secrets` returns `{env, secrets: [{name, set_at, used_by: [app_id, ...]}]}`. **Never** returns values. Listing is read-only; rotation is `$EDITOR` + restart consuming apps.
+- **REST**: `GET /api/secrets` returns `{env, secrets: [{name, set_at, used_by: [app_id, ...]}]}`. **Never** returns values. Superuser only. Listing is read-only; rotation is `$EDITOR` + restart consuming apps.
 - **Logging contract**: no method on this manager ever logs a secret value. Verified by a sentinel-value unit test.
 - **Out of v1**: encryption at rest, audit log, rotation automation, CLI binary, dashboard panel, multi-line values, cross-env sharing.
 
@@ -269,9 +269,9 @@ These components implement persistent authentication, authorization, and machine
 - **AuthProvider / TOTPAuthProvider** (`src/latarnia/auth/providers/`): `AuthProvider` is a Protocol defining `setup_credentials`, `validate`, and `get_setup_form_spec`. `TOTPAuthProvider` is the V1 implementation — generates TOTP secrets, encrypts them with AES-256-GCM (key from `LATARNIA_TOTP_ENC_KEY` in `secrets.env`), and validates TOTP codes.
 - **UserStore** (`src/latarnia/auth/users.py`): User CRUD — create user with setup token, list, deactivate. The first user created via `/auth/setup` becomes the superuser.
 - **SessionStore** (`src/latarnia/auth/sessions.py`): Session create/validate/expire. Cookie value is a random UUIDv4; only its SHA-256 hash is stored. Expired sessions are lazily garbage-collected at login time.
-- **RoleStore** (`src/latarnia/auth/roles.py`): Per-app role lookup and assignment over the `app_roles` table. Role enum: `none | webUI-low | webUI-med | webUI-full | full`. Superuser is a user attribute (not a per-app role) and always resolves to `full`. `is_visible(user, app_name)` returns false when the user's role on the App is `none` (Superusers and unauthenticated dev access see all), controlling dashboard tile visibility. Role management API: `GET /api/auth/roles`, `GET /api/auth/roles/all` (superuser), `POST /api/auth/roles/{app}` (superuser).
+- **RoleStore** (`src/latarnia/auth/roles.py`): Per-app role lookup and assignment over the `app_roles` table. Role enum: `none | webUI-low | webUI-med | webUI-full | full`. Superuser is a user attribute (not a per-app role) and always resolves to `full`. `is_visible(user, app_name)` returns false when the user's role on the App is `none` (Superusers and unauthenticated dev access see all), controlling dashboard tile visibility. `get_role(user, app)` and `get_all_roles(user)` feed the `/api/*` route access checks (see "API route access" under Security). Role management API: `GET /api/auth/roles`, `GET /api/auth/roles/all` (superuser), `POST /api/auth/roles/{app}` (superuser).
 - **JWTAuth / MachineTokenStore** (`src/latarnia/auth/jwt_auth.py`, `tokens.py`): Signs and validates HS256 JWTs (key: `LATARNIA_JWT_SECRET` from `secrets.env`). JWT claims: `{sub, iat, jti, exp, apps, super}` (`jti` is random per token, so identical mints never share a hash — T-0022). A `super` claim grants every App on `/api/apps` and `/api/apps/{id}`; otherwise `apps` scopes access. `MachineTokenStore` persists tokens to the `machine_tokens` table (SHA-256 of raw JWT stored, never plaintext) and supports create/list/revoke. Token management API: `POST /api/auth/tokens`, `GET /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`.
-- **JWTAuthMiddleware** (`src/latarnia/auth/middleware.py`): Pure-ASGI middleware that gates all `/api/*` requests. Accepts either a `Bearer <jwt>` (validated + revocation-checked against `machine_tokens`) or a session cookie. Passes `/mcp` and websocket connections through without session-cookie gating — the MCP Gateway validates its own JWT. Returns 401 on any other unauthenticated request to `/api/*`.
+- **JWTAuthMiddleware** (`src/latarnia/auth/middleware.py`): Pure-ASGI middleware that gates all `/api/*` requests. Accepts either a `Bearer <jwt>` (validated + revocation-checked against `machine_tokens`) or a session cookie. Passes `/mcp` and websocket connections through without session-cookie gating — the MCP Gateway validates its own JWT. Returns 401 on any other unauthenticated request to `/api/*`. The middleware only proves who the caller is; what the caller may do is decided per route (see "API route access" under Security).
 - **LoginLimiter** (`src/latarnia/auth/login_limiter.py`, T-0031): In-memory sliding-window limit on failed logins, per IP and per username (the latter skipped for an IP that username already logged in from since startup). Limits come from `AuthConfig` (`src/latarnia/core/config.py`). State is lost on restart, assumes one process, and each table is capped at `MAX_KEYS`, so many distinct IPs can evict a username's counter; a known IP is still subject to the IP limit. Flow in workflows.md section 15.
 - **Audit and log redaction** (T-0031): `routes.py` writes one `latarnia.auth.audit` INFO line per login and setup attempt. `SetupTokenFilter` (`src/latarnia/auth/log_filters.py`) masks the `token` query value in the `uvicorn.access` log.
 - **Auth Routes** (`src/latarnia/auth/routes.py`): FastAPI router mounting `/auth/*` (login, setup, logout — browser flows; login returns 429 with `Retry-After` when `LoginLimiter` blocks) and `/api/auth/*` (user management, role management, machine token management — JSON API). The `/auth/verify` endpoint is the Caddy `forward_auth` target; it validates the session hash, looks up the per-app role via `RoleStore`, and returns `X-Latarnia-User`, `X-Latarnia-App-Role`, and `X-Latarnia-Is-Super` headers.
@@ -377,7 +377,7 @@ graph LR
 
 ## Log Access Dispatch
 
-The `/api/apps/{id}/logs` endpoint selects the log source based on `(OS, app type)`:
+The `/api/apps/{id}/logs` endpoint (role `full` on the App) selects the log source based on `(OS, app type)`:
 
 | OS | Type | Source |
 |----|------|--------|
@@ -417,7 +417,7 @@ sequenceDiagram
     end
 ```
 
-Discovery does not allocate ports, install dependencies or run `setup_commands`: those happen in `prepare_app` (`POST /api/apps/{id}/prepare`). The registry is rebuilt on every platform start. See [workflows.md](workflows.md) section 2 for the decision logic.
+Discovery does not allocate ports, install dependencies or run `setup_commands`: those happen in `prepare_app` (`POST /api/apps/{id}/prepare`, Superuser only). The registry is rebuilt on every platform start. See [workflows.md](workflows.md) section 2 for the decision logic.
 
 ### Service App Lifecycle
 ```mermaid
@@ -431,6 +431,7 @@ sequenceDiagram
     participant App as Service App
 
     UI->>API: POST /api/apps/{id}/process/start
+    Note right of API: require_app_full: role full on the App, else 403
     API->>Router: pick_launcher(app_entry)
     alt Linux + service type
         Router-->>API: ServiceManager
@@ -540,6 +541,14 @@ sequenceDiagram
 - All external traffic to app web UIs passes through Caddy's `forward_auth` gate
 - All `/api/*` requests are gated by `JWTAuthMiddleware`: accepts a Bearer JWT (checked by `MachineTokenStore.authorize()`) or a valid session cookie; 401 otherwise
 - Machine clients (scripts, AI agents) authenticate with long-lived HS256 JWTs issued via `POST /api/auth/tokens` (any logged-in user; a non-superuser's per-App roles are capped at their own role on that App, and only a superuser may grant `full`, else 403). `MachineTokenStore.authorize()` (`src/latarnia/auth/tokens.py`) is the single validation for Machine Tokens, used by `JWTAuthMiddleware` and the MCP Gateway. On every use it checks signature/expiry, that the token's record exists and is not revoked (DB lookup), and that its owner exists and is active; it then returns a copy of the claims capped at the owner's current role: `super` only while the owner is still a superuser, and each `apps[app]` the lower of the token's role and the owner's current role on that App. A token therefore never outranks its owner, even after the owner is demoted
+- **API route access** (T-0032): the middleware above only authenticates; each `/api/*` route in `src/latarnia/main.py` also checks the caller's role, as a FastAPI dependency in the route decorator (it runs before the handler, so its 403 cannot become a 500). The rule is the same for a browser session and a Machine Token (whose claims are already capped at the owner's role):
+  - **Superuser** (session, or token with `super`): everything; counts as role `full` on every App.
+  - **Platform-level routes** (metrics, config, ports, health control, discovery, prepare, delete, enable/disable, secrets, MCP status, service create): `require_superuser_access` — 403 for anyone else.
+  - **Control and logs of one App** (start, stop, restart, Streamlit launch/stop/touch, logs): `require_app_full` — role `full` on that App.
+  - **Status of one App** (service status, process info, per-App health): `require_app_access` — any role except `none`. 404 if the App is not registered, 401 if no session resolves, 403 for role `none`.
+  - **Listings** across Apps (by type, by status, services, health, running Streamlit, MCP tools) return only Apps where the caller's role is not `none` (`_visible_app_ids`); a Superuser sees all.
+  - **The dashboard** hides the actions the caller cannot use; that is a convenience, the route checks are the enforcement.
+  - **Adding a route**: give it one of the three dependencies, or filter its listing with `_visible_app_ids`. `tests/unit/test_api_route_access.py` walks every registered `/api/*` route and fails when one has no access check; the routes with their own check or an intentional exemption are listed there.
 - MCP Gateway requires a Bearer JWT to open the SSE session (validated by `authorize()`); per-connection `ContextVar` carries the token's capped app scope to isolate concurrent agent connections. An SSE connection that is already open keeps the claims from when it connected; later role changes apply to new connections
 
 ### Resource Management

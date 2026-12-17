@@ -81,8 +81,8 @@ def test_list_apps_for_scoped_machine_token_has_no_password(platform):
 
 def test_other_app_endpoints_have_no_password(platform):
     _assert_redacted(asyncio.run(main.get_app("crm", _request())))
-    _assert_redacted(asyncio.run(main.get_apps_by_type("service")))
-    _assert_redacted(asyncio.run(main.get_apps_by_status("running")))
+    _assert_redacted(asyncio.run(main.get_apps_by_type("service", _request())))
+    _assert_redacted(asyncio.run(main.get_apps_by_status("running", _request())))
 
 
 def test_serializing_keeps_url_in_memory_for_launchers(entry):

@@ -144,6 +144,7 @@ sequenceDiagram
 
     User->>Dash: Click Streamlit app card
     Dash->>API: POST /api/apps/{id}/streamlit/launch
+    Note right of API: role full on the App required (403 otherwise);<br/>the dashboard shows Launch and View Logs only to such callers
     API->>StMgr: Launch or get existing instance
     StMgr->>StApp: Spawn streamlit process (if needed)
     StMgr-->>API: {url, port, pid, status}
@@ -158,6 +159,7 @@ sequenceDiagram
 
     User->>Dash: Click start/stop/restart button on service app card
     Dash->>API: POST /api/apps/{id}/process/{action}
+    Note right of API: require_app_full: role full on the App, else 403<br/>(buttons are hidden from callers without it)
     API->>API: pick_launcher(app_entry)<br/>os + type → launcher
     alt Linux + service
         API->>API: ServiceManager.start/stop/restart_service
@@ -444,7 +446,7 @@ sequenceDiagram
     Note right of Caddy: App receives role header;<br/>may adjust content accordingly
 ```
 
-Role assignment is managed via `GET /api/auth/roles`, `GET /api/auth/roles/all` (superuser only), and `POST /api/auth/roles/{app}` (superuser only). The `RoleStore` (`src/latarnia/auth/roles.py`) reads and writes the `app_roles` table; default effective role for any unassigned (user, app) pair is `none`.
+Every `/api/*` route also checks the caller's role (Superuser only, role `full` on the App, or any role but `none`), and listings return only the Apps the caller can see. The rule, the dependencies and the completeness test are in [architecture.md](architecture.md), "API route access". Role assignment is managed via `GET /api/auth/roles`, `GET /api/auth/roles/all` (superuser only), and `POST /api/auth/roles/{app}` (superuser only). The `RoleStore` (`src/latarnia/auth/roles.py`) reads and writes the `app_roles` table; default effective role for any unassigned (user, app) pair is `none`.
 
 ## 11. JWT Machine Token Issuance and API Call
 
@@ -494,7 +496,7 @@ sequenceDiagram
 
 `LATARNIA_JWT_SECRET` (from `secrets.env`) is the HS256 signing key. Any logged-in user may create a token. A superuser may grant any role. A non-superuser may grant on each App only a role no higher than their own role on that App (order: `ROLE_VALUES` in `src/latarnia/auth/roles.py`), and only a superuser may grant `full`; otherwise the request returns 403 and no token is created.
 
-The role granted at creation is not a permanent entitlement: on every use `MachineTokenStore.authorize()` caps the token at its owner's current role (a demoted or deactivated owner lowers or voids the token at the next request), and a token whose owner is missing or inactive is rejected.
+A Machine Token is held to the same per-route access rule as a session (see [architecture.md](architecture.md), "API route access"): a token without `super` can control or read the logs of an App only with `full` in its scope, can read the status of an App in its scope, and cannot call Superuser-only routes. The role granted at creation is not a permanent entitlement: on every use `MachineTokenStore.authorize()` caps the token at its owner's current role (a demoted or deactivated owner lowers or voids the token at the next request), and a token whose owner is missing or inactive is rejected.
 
 ## 12. MCP Gateway Bearer Auth Flow
 

@@ -300,7 +300,7 @@ platform (403) before your app sees the request.
 
 - `none` — no access; the platform rejects the request (403) before it reaches your app, so you should not normally see this value. Treat as deny if you do.
 - `webUI-low` / `webUI-med` / `webUI-full` — increasing webUI capability. A common pattern: `low` = read-only, `med`+ = create/update, `full` = administrative actions.
-- `full` — full webUI access **plus** REST API access. Superusers always receive `full`.
+- `full` — full webUI access **plus** control of the App through the platform's REST API (start, stop, restart, logs). Every role except `none` may read the App's status. Superusers always receive `full`. The platform enforces this on every `/api/*` route (see [architecture.md](architecture.md), "API route access").
 
 **Trust model**
 
@@ -556,7 +556,7 @@ As of **P-0005 Scope 4**, apps no longer receive a `--logs-dir` argument. Apps l
 - **Linux** (per-app systemd user units): stdout/stderr → journald. Query with `journalctl _SYSTEMD_USER_UNIT=latarnia-{env}-{app}.service` (system journal, no `--user`).
 - **macOS dev** (subprocess fallback): stdout/stderr → file at `/opt/latarnia/{env}/logs/{app_id}.log` (managed by `SubprocessLauncher`; the app does nothing).
 
-The dashboard's log panel queries `/api/apps/{app_id}/logs`, which dispatches to the right source automatically — apps don't need to know which OS they're on.
+The dashboard's log panel (shown only to callers with role `full` on the App) queries `/api/apps/{app_id}/logs`, which dispatches to the right source automatically — apps don't need to know which OS they're on.
 
 **Python Example**:
 ```python
@@ -630,7 +630,7 @@ Two phases:
 4. Provisions the Postgres database and runs migrations (when `database: true`), and sets up Redis Streams (when declared).
 5. Registers the App in the in-memory App Registry with status `discovered`.
 
-**Preparation** (`POST /api/apps/{id}/prepare`):
+**Preparation** (`POST /api/apps/{id}/prepare`, Superuser only):
 1. Installs Python packages from `requirements.txt`.
 2. Runs `install.setup_commands`.
 3. Allocates the App's port (Service Apps).
@@ -688,7 +688,7 @@ Generated units are user-scope; lifecycle commands need `--user`:
 - **Status**: `systemctl --user status latarnia-{env}-{app_id}.service`
 - **Logs**: `journalctl _SYSTEMD_USER_UNIT=latarnia-{env}-{app_id}.service -f` (queries the system journal — Pi has no persistent user-mode journald)
 
-In practice you don't run these by hand — use the dashboard's per-app start/stop/restart buttons or `POST /api/apps/{id}/process/{action}`. macOS dev uses `SubprocessLauncher` (Popen fork) instead of systemd; the same dashboard endpoints work transparently.
+In practice you don't run these by hand — use the dashboard's per-app start/stop/restart buttons or `POST /api/apps/{id}/process/{action}` (role `full` on the App; the dashboard hides the buttons from other roles). macOS dev uses `SubprocessLauncher` (Popen fork) instead of systemd; the same dashboard endpoints work transparently.
 
 ### macOS dev fallback
 
@@ -1247,9 +1247,9 @@ Format rules:
 - Wrap values in **single quotes** to keep `$`, `=`, and whitespace literal: `KEY='val with $ and spaces'`. Without quotes, systemd would expand `$VAR` references.
 - File mode must be **600 or stricter**. The platform refuses to read a wider-mode file and logs a warning.
 
-To **rotate** a secret: edit the file, save, restart the consuming apps (dashboard restart button or `POST /api/apps/{id}/process/restart`). No platform restart needed.
+To **rotate** a secret: edit the file, save, restart the consuming apps (dashboard restart button or `POST /api/apps/{id}/process/restart`, role `full` on the App). No platform restart needed.
 
-To **inspect** what's set: `GET /api/secrets`. Returns names + last-set time + apps consuming each name. **Never returns values** — the listing is purely metadata.
+To **inspect** what's set: `GET /api/secrets` (Superuser only). Returns names + last-set time + apps consuming each name. **Never returns values** — the listing is purely metadata.
 
 ### Platform-level secrets (not app-declared)
 
