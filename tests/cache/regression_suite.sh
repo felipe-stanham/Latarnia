@@ -32,6 +32,15 @@ bash tests/cache/t21_run.sh || RC=1
 bash tests/cache/t23_run.sh || RC=1
 MANIFEST_ROOT="$PWD" bash tests/cache/t24_run.sh 001 002 003 004 || RC=1
 bash tests/cache/t25_run.sh 001 002 003 004 005 006 || RC=1
+#    T-0030 (test_token_follows_owner_current_role), T-0031 (test_login_failures_are_limited,
+#    test_login_audit_and_no_setup_token_in_logs), T-0032 (test_api_routes_check_role). Their last
+#    criterion (existing tests unchanged + full suite) is task-time only; the suite runs in 1).
+#    Failed logins happen only in t31, inside its own app instances: the dev server's limit is not used up.
+bash tests/cache/t30_run.sh 001 002 003 004 005 006 || RC=1
+bash tests/cache/t31_run.sh 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 x01 x02 || RC=1
+bash tests/cache/t32_run.sh 001 002 003 004 005 006 007 008 || RC=1
+#    Entries with no pytest test: linger, Combined Health, Web Dashboard, Streamlit, MCP Gateway, MCP SSE.
+PYTHONPATH=src "$PY" tests/cache/regression_core.py 2>/dev/null || RC=1
 # 4) Dashboard JS function entries
 node tests/cache/regression_dashboard_js.js || RC=1
 # 5) T-0020 API docs entries (Caddyfile + role gating) and live API/MCP/token entries
