@@ -39,6 +39,9 @@ bash tests/cache/t25_run.sh 001 002 003 004 005 006 || RC=1
 bash tests/cache/t30_run.sh 001 002 003 004 005 006 || RC=1
 bash tests/cache/t31_run.sh 001 002 003 004 005 006 007 008 009 010 011 012 013 014 015 016 017 018 019 020 021 022 023 024 x01 x02 || RC=1
 bash tests/cache/t32_run.sh 001 002 003 004 005 006 007 008 || RC=1
+#    T-0035 (test_audit_line_whatever_the_log_level): 001-006; 007 (existing tests unchanged + full
+#    suite) is task-time only, the suite runs in 1).
+bash tests/cache/t35_run.sh 001 002 003 004 005 006 || RC=1
 #    Entries with no pytest test: linger, Combined Health, Web Dashboard, Streamlit, MCP Gateway, MCP SSE.
 PYTHONPATH=src "$PY" tests/cache/regression_core.py 2>/dev/null || RC=1
 # 4) Dashboard JS function entries
