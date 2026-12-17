@@ -77,6 +77,14 @@ class AuthConfig(BaseModel):
     cookie_name: str = "latarnia_session"
     # TOTP issuer label shown in authenticator apps.
     totp_issuer: str = "Latarnia"
+    # Limit on failed logins (T-0031): at most `login_ip_max_failures` per IP in
+    # a sliding window, and `login_user_max_failures` per username from any IP
+    # (not applied to an IP the username already logged in from). All >= 1: a 0
+    # would refuse every login.
+    login_ip_max_failures: int = Field(default=5, ge=1)
+    login_ip_window_minutes: int = Field(default=15, ge=1)
+    login_user_max_failures: int = Field(default=20, ge=1)
+    login_user_window_hours: int = Field(default=24, ge=1)
 
 
 class LatarniaConfig(BaseSettings):
