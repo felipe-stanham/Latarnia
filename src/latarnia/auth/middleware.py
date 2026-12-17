@@ -6,9 +6,10 @@ Pure ASGI (not BaseHTTPMiddleware) so it can act ONLY on the gated prefixes
 untouched. BaseHTTPMiddleware buffers responses and would break SSE streaming.
 
 Gate logic for a gated request:
-  - `Authorization: Bearer <jwt>` present -> validate signature/expiry + check the
-    token is recorded and not revoked. On success, attach claims to
-    `scope["state"]["jwt_claims"]`. On failure, 401.
+  - `Authorization: Bearer <jwt>` present -> `MachineTokenStore.authorize`: validate
+    signature/expiry, check the token is recorded and not revoked and its owner is
+    active, and cap its claims at the owner's current role. On success, attach the
+    capped claims to `scope["state"]["jwt_claims"]`. On failure, 401.
   - else a valid session cookie -> attach `scope["state"]["session_user_id"]`.
   - else 401.
 
@@ -26,10 +27,9 @@ logger = logging.getLogger("latarnia.auth.middleware")
 
 
 class JWTAuthMiddleware:
-    def __init__(self, app, *, jwt_auth, token_store, session_store,
+    def __init__(self, app, *, token_store, session_store,
                  cookie_name, gated_prefixes=("/api/",)):
         self.app = app
-        self.jwt_auth = jwt_auth
         self.tokens = token_store
         self.sessions = session_store
         self.cookie_name = cookie_name
@@ -60,12 +60,7 @@ class JWTAuthMiddleware:
         return await self._reject(send, "Authentication required")
 
     def _authorize_bearer(self, token):
-        claims = self.jwt_auth.validate(token)
-        if claims is None:
-            return None
-        if not self.tokens.is_active(self.jwt_auth.token_hash(token)):
-            return None  # unknown or revoked
-        return claims
+        return self.tokens.authorize(token)
 
     def _cookie(self, cookie_header: str):
         if not cookie_header:

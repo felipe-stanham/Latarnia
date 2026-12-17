@@ -86,7 +86,7 @@ Each app must include a `latarnia.json` file in its root directory:
 - **config.redis_streams_publish**: Array of stream names this app publishes to (default: []). Each stream can have at most one publisher.
 - **config.redis_streams_subscribe**: Array of stream names this app subscribes to (default: []). Consumer groups are created per subscribing app.
 - **config.requires_secrets**: Array of environment-variable names the app needs at runtime (default: []). The platform injects matching values from `/opt/latarnia/{env}/secrets.env` into the app's process environment at launch (P-0006). The platform refuses to start the app if any declared name is missing from the master file. See the "Secrets" section below for the operator-side contract.
-- **config.public_routes**: Array of path-prefix strings (default: []). Each prefix is served by Caddy without `forward_auth` — fully anonymous, identity headers stripped. The app receives the path with `/apps/{name}` removed (e.g. `/apps/x/b/foo` → `/b/foo`). Validation rules: each entry must start with `/`; entries that are exactly `/`, are empty, or overlap reserved paths (`/health`, `/openapi.json`) are silently dropped with a WARNING log — the app still starts and the Caddyfile is unaffected for those entries. Changes take effect on the next app discovery or platform restart. `/b/` is the platform convention for public bundles (see Path Conventions above).
+- **config.public_routes**: Array of path-prefix strings (default: []). Each prefix is served by Caddy without `forward_auth` — fully anonymous, identity headers stripped. The app receives the path with `/apps/{name}` removed (e.g. `/apps/x/b/foo` → `/b/foo`). Validation rules: each entry must start with `/`; entries that are exactly `/`, are empty, or are exactly a reserved path (`/health`, `/openapi.json`) are dropped with a WARNING log — the app still starts and the Caddyfile is unaffected for those entries. Only exact matches are checked: a prefix such as `/h` or `/health/` is accepted and would make the health endpoint public, so do not declare one. Changes take effect on a platform restart, or on the next app discovery if the Manifest `version` changed. `/b/` is the platform convention for public bundles (see Path Conventions above).
 - **install.setup_commands**: Shell commands to run during installation
 - **events.publishes** / **events.subscribes**: documentation-only; the platform does not read them (see the Redis Integration section). Use `config.redis_streams_publish` / `config.redis_streams_subscribe` for platform-managed messaging.
 - **requires**: Array of dependency objects. Each declares a required app and minimum version. If any dependency is unmet at discovery time, the app will not be registered.
@@ -280,7 +280,7 @@ All endpoints must return standard HTTP status codes with JSON error responses:
 ## Authentication Headers (P-0008)
 
 After P-0008, Caddy is the single ingress and authenticates every request
-before proxying it to your app. On authenticated requests the platform injects
+before proxying it to your app, except on the `public_routes` you declare. On authenticated requests the platform injects
 the following headers so your app knows *who* is calling and at *what access
 level* — your app never implements authentication itself.
 
@@ -300,7 +300,7 @@ platform (403) before your app sees the request.
 
 - `none` — no access; the platform rejects the request (403) before it reaches your app, so you should not normally see this value. Treat as deny if you do.
 - `webUI-low` / `webUI-med` / `webUI-full` — increasing webUI capability. A common pattern: `low` = read-only, `med`+ = create/update, `full` = administrative actions.
-- `full` — full webUI access **plus** REST API access. Superusers always receive `full`.
+- `full` — full webUI access **plus** control of the App through the platform's REST API (start, stop, restart, logs). Every role except `none` may read the App's status. Superusers always receive `full`. The platform enforces this on every `/api/*` route (see [architecture.md](architecture.md), "API route access").
 
 **Trust model**
 
@@ -556,7 +556,7 @@ As of **P-0005 Scope 4**, apps no longer receive a `--logs-dir` argument. Apps l
 - **Linux** (per-app systemd user units): stdout/stderr → journald. Query with `journalctl _SYSTEMD_USER_UNIT=latarnia-{env}-{app}.service` (system journal, no `--user`).
 - **macOS dev** (subprocess fallback): stdout/stderr → file at `/opt/latarnia/{env}/logs/{app_id}.log` (managed by `SubprocessLauncher`; the app does nothing).
 
-The dashboard's log panel queries `/api/apps/{app_id}/logs`, which dispatches to the right source automatically — apps don't need to know which OS they're on.
+The dashboard's log panel (shown only to callers with role `full` on the App) queries `/api/apps/{app_id}/logs`, which dispatches to the right source automatically — apps don't need to know which OS they're on.
 
 **Python Example**:
 ```python
@@ -595,7 +595,7 @@ If enabled in the manifest config, the following are also passed:
 - `redis-url`: Redis connection string (when `redis_required: true`)
 - `mcp-port`: MCP server port (when `mcp_server: true`)
 - `data-dir`: Data directory path (when `data_dir: true`)
-- `db-url`: Database connection URL (when `database: true`)
+- `db-url`: the literal `env:DATABASE_URL` (when `database: true`); read the connection URL from the `DATABASE_URL` environment variable
 
 > **Removed**: `--logs-dir` (deprecated in P-0005 Scope 4). Log to stdout/stderr.
 
@@ -630,7 +630,7 @@ Two phases:
 4. Provisions the Postgres database and runs migrations (when `database: true`), and sets up Redis Streams (when declared).
 5. Registers the App in the in-memory App Registry with status `discovered`.
 
-**Preparation** (`POST /api/apps/{id}/prepare`):
+**Preparation** (`POST /api/apps/{id}/prepare`, Superuser only):
 1. Installs Python packages from `requirements.txt`.
 2. Runs `install.setup_commands`.
 3. Allocates the App's port (Service Apps).
@@ -653,7 +653,7 @@ Wants=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/latarnia/{env}/apps/{app_id}
+WorkingDirectory=/opt/latarnia/{env}/apps/{app_folder}
 ExecStart=/opt/latarnia/{env}/.venv/bin/python {main_file} --port {port} [--mcp-port {mcp_port}] [--redis-url {url}] [--data-dir {dir}] [--db-url env:DATABASE_URL]
 Restart=on-failure
 RestartSec=5
@@ -688,7 +688,7 @@ Generated units are user-scope; lifecycle commands need `--user`:
 - **Status**: `systemctl --user status latarnia-{env}-{app_id}.service`
 - **Logs**: `journalctl _SYSTEMD_USER_UNIT=latarnia-{env}-{app_id}.service -f` (queries the system journal — Pi has no persistent user-mode journald)
 
-In practice you don't run these by hand — use the dashboard's per-app start/stop/restart buttons or `POST /api/apps/{id}/process/{action}`. macOS dev uses `SubprocessLauncher` (Popen fork) instead of systemd; the same dashboard endpoints work transparently.
+In practice you don't run these by hand — use the dashboard's per-app start/stop/restart buttons or `POST /api/apps/{id}/process/{action}` (role `full` on the App; the dashboard hides the buttons from other roles). macOS dev uses `SubprocessLauncher` (Popen fork) instead of systemd; the same dashboard endpoints work transparently.
 
 ### macOS dev fallback
 
@@ -1097,9 +1097,11 @@ gateway forwards the caller's role on the SSE connection as the
 `X-Latarnia-App-Role` header (same values as the webUI header above). The role
 level matches the user's webUI role for your app.
 
-- MCP servers **may** use this header to restrict which tools they expose
-  (`tools/list`) or which they allow to execute (`tools/call`) — e.g. only
-  offer destructive/write tools to `webUI-full` and `full`.
+- MCP servers **may** use this header to restrict which tools they allow to
+  execute (`tools/call`) — e.g. only run destructive/write tools for
+  `webUI-full` and `full`. It cannot be used to vary `tools/list`: the gateway
+  fetches the list once, without a role header, and serves it to every caller
+  that has access to the App.
 - This is optional: an app that ignores the header exposes all its tools to any
   caller the gateway lets through (the gateway already requires a valid,
   in-scope machine token before connecting).
@@ -1149,7 +1151,7 @@ curl -N http://localhost:9001/sse
 ## Database & Migrations
 
 ### Overview
-Apps that declare `database: true` in their manifest receive an isolated Postgres database provisioned by the platform. The connection string is passed via `--db-url` at launch.
+Apps that declare `database: true` in their manifest receive an isolated Postgres database provisioned by the platform. The connection string is passed in the `DATABASE_URL` environment variable at launch; `--db-url` carries the literal `env:DATABASE_URL`, which tells the App to read it from there.
 
 ### What the Platform Provides
 - A dedicated database and role named from `postgres.database_prefix` / `postgres.role_prefix` and the App name (`-` mapped to `_`); see `DbProvisioner._generate_names` in `src/latarnia/managers/db_provisioner.py`. The role has LOGIN and CONNECT privileges on its own database only.
@@ -1173,12 +1175,12 @@ my_app/
 **Rules:**
 - Files must be named with a numeric prefix (e.g., `001_`, `002_`) for ordering
 - Migrations run in numeric order during a single transaction
-- Each migration runs exactly once — the platform tracks applied migrations via checksums
+- Each migration runs exactly once — the platform tracks applied migrations by file name in `schema_versions` (a checksum is stored but never compared, so editing an applied file has no effect)
 - On failure: the transaction rolls back and the app is NOT registered. If the database was created in that same run, it and its role are dropped (clean slate); an existing database is kept. A failed migration on a version bump marks the app `error` and keeps the database.
 - Migrations are forward-only — there is no rollback automation
 
 ### App Responsibilities
-- Use the `--db-url` connection string for all database access
+- Use the `DATABASE_URL` connection string for all database access
 - Do NOT create databases or roles — the platform handles this
 - Ship all schema changes as migration files
 - Test migrations locally before deploying
@@ -1247,9 +1249,9 @@ Format rules:
 - Wrap values in **single quotes** to keep `$`, `=`, and whitespace literal: `KEY='val with $ and spaces'`. Without quotes, systemd would expand `$VAR` references.
 - File mode must be **600 or stricter**. The platform refuses to read a wider-mode file and logs a warning.
 
-To **rotate** a secret: edit the file, save, restart the consuming apps (dashboard restart button or `POST /api/apps/{id}/process/restart`). No platform restart needed.
+To **rotate** a secret: edit the file, save, restart the consuming apps (dashboard restart button or `POST /api/apps/{id}/process/restart`, role `full` on the App). No platform restart needed.
 
-To **inspect** what's set: `GET /api/secrets`. Returns names + last-set time + apps consuming each name. **Never returns values** — the listing is purely metadata.
+To **inspect** what's set: `GET /api/secrets` (Superuser only). Returns names + last-set time + apps consuming each name. **Never returns values** — the listing is purely metadata.
 
 ### Platform-level secrets (not app-declared)
 
@@ -1372,8 +1374,8 @@ The platform creates a consumer group per subscribing app. Use `XREADGROUP` and 
 
 ```python
 r = redis.from_url(redis_url)
-group = "my_app"  # Your app_id is the consumer group name
-consumer = "my_app-1"
+group = "my-app"  # Your app_id (folder name, `_` becomes `-`) is the consumer group name
+consumer = "my-app-1"
 
 while True:
     messages = r.xreadgroup(group, consumer,

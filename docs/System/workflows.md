@@ -144,20 +144,22 @@ sequenceDiagram
 
     User->>Dash: Click Streamlit app card
     Dash->>API: POST /api/apps/{id}/streamlit/launch
+    Note right of API: role full on the App required (403 otherwise);<br/>the dashboard shows Launch and View Logs only to such callers
     API->>StMgr: Launch or get existing instance
     StMgr->>StApp: Spawn streamlit process (if needed)
     StMgr-->>API: {url, port, pid, status}
     API-->>Dash: Streamlit URL
     Dash-->>User: Open modal with iframe to Streamlit
 
-    User->>Dash: Interact with Streamlit iframe
-    Dash->>API: POST /api/apps/{id}/streamlit/touch
+    User->>Dash: Keep the modal open
+    Dash->>API: POST /api/apps/{id}/streamlit/touch (timer, every 60 s while the modal is open)
     Note right of StMgr: TTL timer resets on each touch
 
     Note over User,StApp: Service App Lifecycle Buttons (start / stop / restart)
 
-    User->>Dash: Click start/stop/restart button on service app card
+    User->>Dash: Click start/stop/restart button in the Service App's Details modal
     Dash->>API: POST /api/apps/{id}/process/{action}
+    Note right of API: require_app_full: role full on the App, else 403<br/>(buttons are hidden from callers without it)
     API->>API: pick_launcher(app_entry)<br/>os + type → launcher
     alt Linux + service
         API->>API: ServiceManager.start/stop/restart_service
@@ -444,7 +446,7 @@ sequenceDiagram
     Note right of Caddy: App receives role header;<br/>may adjust content accordingly
 ```
 
-Role assignment is managed via `GET /api/auth/roles`, `GET /api/auth/roles/all` (superuser only), and `POST /api/auth/roles/{app}` (superuser only). The `RoleStore` (`src/latarnia/auth/roles.py`) reads and writes the `app_roles` table; default effective role for any unassigned (user, app) pair is `none`.
+Every `/api/*` route also checks the caller's role (Superuser only, role `full` on the App, or any role but `none`), and listings return only the Apps the caller can see. The rule, the dependencies and the completeness test are in [architecture.md](architecture.md), "API route access". Role assignment is managed via `GET /api/auth/roles`, `GET /api/auth/roles/all` (superuser only), and `POST /api/auth/roles/{app}` (superuser only). The `RoleStore` (`src/latarnia/auth/roles.py`) reads and writes the `app_roles` table; default effective role for any unassigned (user, app) pair is `none`.
 
 ## 11. JWT Machine Token Issuance and API Call
 
@@ -476,21 +478,25 @@ sequenceDiagram
     Client->>Client: GET /api/apps\nAuthorization: Bearer <jwt>
     Client->>MW: GET /api/apps [Authorization: Bearer jwt]
     Note over MW: JWTAuthMiddleware intercepts all /api/* requests
-    MW->>MW: JWTAuth.validate(token)
-    MW->>DB: MachineTokenStore.is_active(token_hash): a record exists and is not revoked
-    alt JWT invalid, expired, or revoked
+    MW->>MTS: authorize(token)
+    MTS->>MTS: JWTAuth.validate(token) (signature, expiry)
+    MTS->>DB: token record exists and is not revoked; owner exists and is active; owner's current roles
+    alt JWT invalid, expired, revoked, or owner missing/inactive
         MW-->>Client: 401 Unauthorized
     else Valid
-        MW->>MW: Attach JWT claims (app_scope) to the request
+        MTS-->>MW: claims capped at owner's current role (super only if owner is superuser; apps[app] = lower of token and owner role)
+        MW->>MW: Attach the capped claims (app_scope) to the request
         MW-->>Client: 200 OK (response filtered to apps in scope)
     end
 
     Note over Operator,DB: Token management
-    Operator->>Auth: GET /api/auth/tokens  →  list active tokens (no plaintext values)
+    Operator->>Auth: GET /api/auth/tokens  →  list the caller's tokens, including revoked and expired ones (no plaintext values)
     Operator->>Auth: DELETE /api/auth/tokens/{id}  →  set revoked_at = now()
 ```
 
 `LATARNIA_JWT_SECRET` (from `secrets.env`) is the HS256 signing key. Any logged-in user may create a token. A superuser may grant any role. A non-superuser may grant on each App only a role no higher than their own role on that App (order: `ROLE_VALUES` in `src/latarnia/auth/roles.py`), and only a superuser may grant `full`; otherwise the request returns 403 and no token is created.
+
+A Machine Token is held to the same per-route access rule as a session (see [architecture.md](architecture.md), "API route access"): a token without `super` can control or read the logs of an App only with `full` in its scope, can read the status of an App in its scope, and cannot call Superuser-only routes. The role granted at creation is not a permanent entitlement: on every use `MachineTokenStore.authorize()` caps the token at its owner's current role (a demoted or deactivated owner lowers or voids the token at the next request), and a token whose owner is missing or inactive is rejected.
 
 ## 12. MCP Gateway Bearer Auth Flow
 
@@ -508,15 +514,13 @@ sequenceDiagram
     Note over Caddy: /mcp/* has NO forward_auth<br/>(gateway validates the JWT internally)
     Caddy->>GW: Proxy request (Bearer header forwarded)
 
-    GW->>GW: Validate JWT signature + expiry
-    GW->>DB: SELECT machine_tokens WHERE token_hash=SHA256(jwt) AND revoked_at IS NULL
-    alt Invalid or revoked
+    GW->>DB: MachineTokenStore.authorize(jwt): signature + expiry, record not revoked, owner active, owner's current roles
+    alt Invalid, revoked, or owner missing/inactive
         GW-->>Agent: 401 Unauthorized
     else Valid
-        GW->>GW: Extract app_scope from JWT claims (ContextVar per connection)
+        GW->>GW: Extract app_scope from the owner-capped claims (ContextVar per connection)
         Note over GW: Tool list filtered to apps the token has access to
-        GW->>AppMCP: Connect to app MCP server\nX-Latarnia-App-Role: <role_from_scope>
-        GW-->>Agent: SSE stream open; aggregated tool list (scoped)
+        GW-->>Agent: SSE stream open; aggregated tool list (scoped, from the in-memory Tool Index)
 
         Agent->>GW: call_tool(app.tool_name, args)
         GW->>GW: Check token has access to app
@@ -526,7 +530,7 @@ sequenceDiagram
     end
 ```
 
-The MCP Gateway uses a per-connection `ContextVar` to carry the token's app scope — this isolates concurrent connections. Websocket and `/mcp` traffic passes through `JWTAuthMiddleware` without session-cookie gating; JWT is the sole credential path for machine clients on `/mcp`.
+The MCP Gateway uses a per-connection `ContextVar` to carry the token's app scope — this isolates concurrent connections. The claims are capped once, when the SSE connection opens; a connection that is already open keeps them until it reconnects. Websocket and `/mcp` traffic passes through `JWTAuthMiddleware` without session-cookie gating; JWT is the sole credential path for machine clients on `/mcp`.
 
 ## 13. Caddy Ingress — App Request Flow
 
@@ -568,7 +572,7 @@ flowchart TD
     Request([Incoming HTTPS request]) --> RouteMatch{Route match?}
 
     RouteMatch -- "/auth/*" --> PublicLatarnia[Proxy to Latarnia :8000<br/>no auth check]
-    RouteMatch -- "/api/* and /mcp/*" --> NoFwd[Proxy to Latarnia :8000<br/>NO forward_auth; JWTAuthMiddleware / MCP Gateway<br/>accept a Bearer JWT or a session]
+    RouteMatch -- "/api/* and /mcp/*" --> NoFwd[Proxy to Latarnia :8000<br/>NO forward_auth; JWTAuthMiddleware accepts a Bearer JWT or a session,<br/>MCP Gateway a Bearer JWT only]
     RouteMatch -- "/apps/name/public_route*<br/>(public_routes in manifest)" --> PublicApp[Strip /apps/name, strip X-Latarnia-* headers,<br/>proxy to App port, no auth]
     RouteMatch -- "/apps/name/*" --> ForwardAuth[forward_auth to /auth/verify<br/>X-Latarnia-App: name]
     RouteMatch -- "/* catch-all (dashboard, /docs)" --> ForwardAuthCatchAll[forward_auth to /auth/verify]
@@ -625,3 +629,28 @@ flowchart TD
     Empty -- no --> E404
     Empty -- yes --> Out[Prune components, rewrite servers,<br/>return page or schema]
 ```
+
+## 15. Login Attempt Limit and Audit Line (T-0031)
+
+How `POST /auth/login` limits failed attempts and records every login and setup attempt. Code: `post_login` in `src/latarnia/auth/routes.py`, rules in `src/latarnia/auth/login_limiter.py`. The limits (failures and window per IP and per username) are the `login_*` fields of `AuthConfig` in `src/latarnia/core/config.py`; they are not copied here.
+
+```mermaid
+flowchart TD
+    Req([POST /auth/login username + code]) --> Id[Normalize username;<br/>invalid shape becomes the key INVALID_USERNAME]
+    Id --> Chk{LoginLimiter.check<br/>IP and username}
+    Chk -- blocked --> B429[429 + Retry-After<br/>audit: result=blocked, reason=ip or user]
+    Chk -- allowed --> Look{Valid username?}
+    Look -- no --> Fail
+    Look -- yes --> Auth{Known + active +<br/>TOTP code valid?}
+    Auth -- no --> Fail[record_failure for IP and username<br/>audit: result=failed, reason<br/>401 same message for every reason]
+    Auth -- yes --> Ok[create session, record_success IP+username<br/>audit: result=ok, 303 redirect]
+```
+
+- **Per IP:** always applies, also to an IP the username already logged in from.
+- **Per username:** counts failures from any IP, but is skipped for a known IP, one from which that username already logged in (or completed setup) since the platform started. This keeps a stranger from locking the owner out from the owner's own IP.
+- **Order:** the check runs before the user lookup and the code check, so a blocked attempt cannot confirm a guess and does not use up a TOTP window.
+- **In memory:** the counters and known IPs reset on restart, and one uvicorn process is assumed.
+- **Limit of the design (eviction):** each of the three tables (IPs, usernames, known IPs) is capped at `MAX_KEYS`, dropping the least recently updated key first. An attacker using thousands of IPs can push a username's counter out of the table and so reset it.
+- **Limit of the design (known IP):** a known IP is exempt only from the username limit. It is still subject to the IP limit.
+- **Audit line:** every login and setup attempt writes one INFO line on the `latarnia.auth.audit` logger (`auth_event`, `result`, `reason`, `user`, `user_id`, `ip`, `retry_after`). The username is logged only when it has a valid shape (else `<invalid>`), and codes and setup tokens are never logged.
+- **Setup tokens in the access log:** `SetupTokenFilter` (`src/latarnia/auth/log_filters.py`), attached to the `uvicorn.access` logger in `setup_logging` (`src/latarnia/main.py`), replaces the value of the `token` query parameter with `***`, so `GET /auth/setup?token=...` does not leak an invite link.

@@ -1,24 +1,25 @@
 # System: Latarnia
 
 ## What This System Does
-Latarnia is a self-hosted platform for exposing Apps. An App is a folder with a `latarnia.json` Manifest; the platform discovers it, provisions what it declares (Postgres database, Redis Streams, Secrets, ports), runs it under systemd, monitors its health, and publishes it behind a single authenticated ingress (Caddy + TOTP sessions / JWT machine tokens). Users are platform-wide and receive a per-App role. Each App is exposed through its web UI (via the dashboard) and its MCP tools (aggregated by the MCP Gateway). Apps can be either long-running **Service Apps** (FastAPI) or on-demand **Streamlit Apps** (with TTL-based cleanup). It runs on a Raspberry Pi 5 (8GB RAM) with `dev`/`tst`/`prd` side by side.
+Latarnia is a self-hosted platform for exposing Apps. An App is a folder with a `latarnia.json` Manifest; the platform discovers it, provisions what it declares (Postgres database, Redis Streams, Secrets, ports), runs it under systemd, monitors its health, and publishes it behind a single authenticated ingress (Caddy + TOTP sessions / JWT machine tokens). Users are platform-wide and receive a per-App role. Each App is exposed through its web UI (via the dashboard) and its MCP tools (aggregated by the MCP Gateway). Apps can be either long-running **Service Apps** (FastAPI) or on-demand **Streamlit Apps** (with TTL-based cleanup). It runs on a Raspberry Pi 5 (8GB RAM) with `tst` and `prd` side by side; `dev` is the local workstation.
 
 ## Architecture Principles
-- **Manual refresh pattern**: No auto-updates to reduce Pi resource usage
-- **App independence**: Each app is fully self-contained with its own dependencies, data directory, and logs
+- **Manual refresh pattern**: The dashboard does not poll, to reduce Pi resource usage. The one live element is the activity feed, pushed over `/ws/activity` (Superusers only)
+- **App independence**: Each App has its own folder, `requirements.txt`, data directory and logs. All Apps of an environment share the platform's Python venv (`install_dependencies` runs the platform's `pip`), so their dependencies must be compatible
 - **Centralized shared resources**: Data (`data/`) and logs (`logs/`) directories are shared but organized per-app
-- **Modal UI strategy**: Both Streamlit apps and service app UIs render in modals on the dashboard
+- **App UIs**: Streamlit Apps open in a modal on the dashboard; a Service App's web UI (`has_web_ui`) opens in a new tab at `/apps/{name}/`
 - **Persistence**: Config in `config/config.json`; platform auth state in Postgres (`latarnia_platform_{env}`); per-App data in its own Postgres database and `data/{app_id}/`. The App Registry is in memory only, rebuilt by `discover_apps()` on every start
 - **Redis Streams bus**: App-to-App messaging goes through Redis Streams (`latarnia:streams:*`); no pub/sub
 - **systemd integration**: Service apps managed as systemd units for reliability
 
 ## Cross-Project Constraints
-- Target hardware: Raspberry Pi 5, 8GB RAM, ARM64, Raspberry Pi OS — runs `dev`/`tst`/`prd`. Keep code arch-agnostic (each App builds its own venv on the host).
+- Target hardware: Raspberry Pi 5, 8GB RAM, ARM64, Raspberry Pi OS — runs `tst` and `prd`. Keep code arch-agnostic (each environment builds its own venv on the host).
 - Tech stack: Python 3.10+, FastAPI, Bootstrap 5, Redis, Postgres (with `pgvector` enabled cluster-wide as a platform-default extension)
 - Port ranges: Main app on 8000 (`system.main_port`); Service Apps and MCP servers get ports from `process_manager.port_range` and `process_manager.mcp_port_range` (`src/latarnia/core/config.py`); Streamlit apps take their port from the same Service App range via `port_manager.allocate_port` (`process_manager.streamlit_port` is currently unused)
 - Environment port isolation (homeserver multi-env): each env's `config/config.json` sets its own non-overlapping ranges
 
 - Production deployment path: `/opt/latarnia/`
+- Every `/api/*` route checks the caller's role, not only that the caller is logged in. The rule and what to do when adding a route: `docs/System/architecture.md`, "API route access"; `tests/unit/test_api_route_access.py` fails on a route without a check.
 - All apps must provide a `latarnia.json` manifest and `requirements.txt`
 - App specification details in `docs/System/app-specification.md`
 
@@ -60,7 +61,9 @@ MCP servers are configured in `.mcp.json` at the project root.
 
 `example_full_app` and `example_companion` (in `examples/`) are the integration test fixtures for the platform. They exercise every platform feature: Postgres DB with migrations, MCP server with tools, Redis Streams, web UI proxy, and app dependencies. Any change to a platform feature must be accompanied by a corresponding update to `example_full_app` that exercises that feature.
 
-> **Source of truth:** `examples/` is committed to git. `apps/` is gitignored and populated from `examples/` during deployment. All changes to example apps must be made in `examples/`, never in `apps/`.
+> **Source of truth:** `examples/` is committed to git; `apps/` is gitignored. All changes to example apps must be made in `examples/`, never in `apps/`.
+
+> **Always current on `tst`:** every `tst` deploy also installs the current `examples/` Apps into `apps/` on the host; a `tst` deploy is not finished until both copies match the repo. The deploy Action does not do this (it never touches `apps/`): it is a manual step, see `docs/local/deployment.md`.
 
 To run integration tests locally, copy examples to `apps/`:
 ```
@@ -72,7 +75,7 @@ cp -r examples/example_companion apps/
 | Target      | Environments | Description                        |
 |-------------|--------------|------------------------------------|
 | local       | dev          | Developer workstation (macOS)      |
-| homeserver  | dev, tst, prd| Raspberry Pi 5 — self-hosted multi-environment |
+| homeserver  | tst, prd     | Raspberry Pi 5 — self-hosted multi-environment |
 
 `prd` runs on the homeserver only. Deploys pick the host by its explicit
 self-hosted runner label (`homeserver`), never by the default `ARM64`/`X64`

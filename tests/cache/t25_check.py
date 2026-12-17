@@ -56,9 +56,9 @@ class Env:
         roles = RoleStore(self.db, self.users)
         totp = TOTPAuthProvider(self.db, lambda: b"x" * 32, issuer="T25")
         self.jwt = JWTAuth(lambda: "t25-check-jwt-secret-0123456789-abcdef")
-        tokens = MachineTokenStore(self.db, self.jwt)
+        tokens = MachineTokenStore(self.db, self.jwt, user_store=self.users, role_store=roles)
         app = FastAPI()
-        app.add_middleware(JWTAuthMiddleware, jwt_auth=self.jwt, token_store=tokens,
+        app.add_middleware(JWTAuthMiddleware, token_store=tokens,
                            session_store=self.sessions, cookie_name=COOKIE)
         app.include_router(build_auth_router(self.db, self.users, self.sessions, totp, cfg,
                                              role_store=roles, jwt_auth=self.jwt,

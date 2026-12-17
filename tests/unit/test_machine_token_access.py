@@ -134,7 +134,7 @@ def test_same_second_identical_issue_is_unique(monkeypatch):
 def test_same_second_identical_create_token_inserts_distinct_hashes(monkeypatch):
     # t22-006 (unit half): the stored hashes differ, so UNIQUE cannot collide.
     db = MagicMock()
-    store = MachineTokenStore(db, _frozen_auth(monkeypatch))
+    store = MachineTokenStore(db, _frozen_auth(monkeypatch), user_store=MagicMock(), role_store=MagicMock())
     raw1 = store.create_token("u", "agent", {"a": "full"}, True, granted_by="u")
     raw2 = store.create_token("u", "agent", {"a": "full"}, True, granted_by="u")
     assert raw1 != raw2
