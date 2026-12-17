@@ -269,8 +269,8 @@ Paths are env-scoped (P-0004): the same Pi runs `tst` and `prd` side-by-side und
 /opt/latarnia/{env}/                   # env ∈ {tst, prd}
 ├── .venv/                             # Python venv (one per env, used by main + per-app units)
 ├── src/                               # Platform source (git checkout)
-├── apps/                              # Discovered apps (deploy-time copy of examples/, plus real apps in PRD)
-│   └── {app_id}/
+├── apps/                              # Discovered apps (gitignored; installed by hand, never by the deploy Action)
+│   └── {app_folder}/
 │       ├── latarnia.json
 │       ├── app.py
 │       ├── requirements.txt

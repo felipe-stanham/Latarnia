@@ -187,7 +187,7 @@ graph TB
   - TTL-based idle cleanup (`default_ttl` in `src/latarnia/managers/streamlit_manager.py`; the config keys `process_manager.streamlit_port` and `process_manager.streamlit_ttl_seconds` currently have no effect)
   - Port allocation for Streamlit apps via `port_manager.allocate_port(app_id, 'streamlit')` from the Service App range (`process_manager.port_range`)
   - Modal integration with main dashboard
-  - Resource monitoring and cleanup
+  - Process liveness checks and cleanup
 
 ### 7. System Monitor
 - **Purpose**: Hardware and system metrics collection
@@ -250,7 +250,7 @@ graph TB
 - **TLS**: Let's Encrypt ACME (real domains); Caddy self-signed (localhost dev). Domain read from `{ENV}_DOMAIN` config.
 - **Ports**: `:443` for both PRD and TST, each on its own domain (`{PRD_DOMAIN}` / `{TST_DOMAIN}`) and routed by SNI/Host; `:80` ACME HTTP-01 challenge (T-0017 — TST was `:8443` before it had its own domain).
 - **Route structure** (generated per environment by `CaddyConfigManager`):
-  - `/auth/*` — public, proxied to Latarnia `:8000`
+  - `/auth/*` — public, proxied to Latarnia `:8000` (`:8000` here and below stands for `system.main_port`, which each host sets in its `config.json`)
   - `/api/*`, `/mcp/*` — proxied to Latarnia `:8000` **without** `forward_auth`; Latarnia authenticates internally (`JWTAuthMiddleware` accepts a Bearer JWT or session cookie on `/api/*`; the MCP gateway validates the Bearer JWT on `/mcp`). `forward_auth` only checks the session cookie, so it would reject machine tokens (T-0002).
   - `/apps/{name}/*` — protected via `forward_auth` to `/auth/verify`; Caddy strips the `/apps/{name}` prefix with `handle_path` before proxying to app port (Service Apps only; Streamlit Apps have no Caddy route block)
   - `/*` catch-all — protected via `forward_auth`; proxied to Latarnia `:8000` (dashboard, platform `/docs` and `/openapi.json`, API docs pages, and other browser routes). Any logged-in user can open them; the API docs router applies the per-App role check.
@@ -273,7 +273,7 @@ These components implement persistent authentication, authorization, and machine
 - **JWTAuth / MachineTokenStore** (`src/latarnia/auth/jwt_auth.py`, `tokens.py`): Signs and validates HS256 JWTs (key: `LATARNIA_JWT_SECRET` from `secrets.env`). JWT claims: `{sub, iat, jti, exp, apps, super}` (`jti` is random per token, so identical mints never share a hash — T-0022). A `super` claim grants every App on `/api/apps` and `/api/apps/{id}`; otherwise `apps` scopes access. `MachineTokenStore` persists tokens to the `machine_tokens` table (SHA-256 of raw JWT stored, never plaintext) and supports create/list/revoke. Token management API: `POST /api/auth/tokens`, `GET /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`.
 - **JWTAuthMiddleware** (`src/latarnia/auth/middleware.py`): Pure-ASGI middleware that gates all `/api/*` requests. Accepts either a `Bearer <jwt>` (validated + revocation-checked against `machine_tokens`) or a session cookie. Passes `/mcp` and websocket connections through without session-cookie gating — the MCP Gateway validates its own JWT. Returns 401 on any other unauthenticated request to `/api/*`. The middleware only proves who the caller is; what the caller may do is decided per route (see "API route access" under Security).
 - **LoginLimiter** (`src/latarnia/auth/login_limiter.py`, T-0031): In-memory sliding-window limit on failed logins, per IP and per username (the latter skipped for an IP that username already logged in from since startup). Limits come from `AuthConfig` (`src/latarnia/core/config.py`). State is lost on restart, assumes one process, and each table is capped at `MAX_KEYS`, so many distinct IPs can evict a username's counter; a known IP is still subject to the IP limit. Flow in workflows.md section 15.
-- **Audit and log redaction** (T-0031): `routes.py` writes one `latarnia.auth.audit` INFO line per login and setup attempt. `SetupTokenFilter` (`src/latarnia/auth/log_filters.py`) masks the `token` query value in the `uvicorn.access` log.
+- **Audit and log redaction** (T-0031): `routes.py` writes one `latarnia.auth.audit` INFO line per login and setup attempt; it follows `logging.level`, so an environment set to `WARNING` does not get it. `SetupTokenFilter` (`src/latarnia/auth/log_filters.py`) masks the `token` query value in the `uvicorn.access` log.
 - **Auth Routes** (`src/latarnia/auth/routes.py`): FastAPI router mounting `/auth/*` (login, setup, logout — browser flows; login returns 429 with `Retry-After` when `LoginLimiter` blocks) and `/api/auth/*` (user management, role management, machine token management — JSON API). The `/auth/verify` endpoint is the Caddy `forward_auth` target; it validates the session hash, looks up the per-app role via `RoleStore`, and returns `X-Latarnia-User`, `X-Latarnia-App-Role`, and `X-Latarnia-Is-Super` headers.
 
 ### 14. API Docs (T-0020)
@@ -524,12 +524,12 @@ sequenceDiagram
 
 ### Process Isolation
 - Each app runs as separate systemd service
-- Apps cannot access each other's data directly
+- Apps are expected not to access each other's data directly. This is a convention: every App unit runs as the same OS user with no sandbox directives, so nothing enforces it at the file-system level
 - Shared resources through well-defined interfaces only
 
 ### File System Security
 - Apps have dedicated data directories
-- No cross-app file access
+- Cross-App file access is not part of any contract, but it is not blocked (see Process Isolation)
 - Logs isolated per application
 - Configuration files protected
 
@@ -538,7 +538,7 @@ sequenceDiagram
 - Apps communicate via Redis Streams
 - No direct inter-app network connections
 - Caddy is the sole external ingress; app ports and Latarnia :8000 are blocked from external access by ufw
-- All external traffic to app web UIs passes through Caddy's `forward_auth` gate
+- All external traffic to App web UIs passes through Caddy's `forward_auth` gate, except the `public_routes` an App declares in its Manifest, which are anonymous
 - All `/api/*` requests are gated by `JWTAuthMiddleware`: accepts a Bearer JWT (checked by `MachineTokenStore.authorize()`) or a valid session cookie; 401 otherwise
 - Machine clients (scripts, AI agents) authenticate with long-lived HS256 JWTs issued via `POST /api/auth/tokens` (any logged-in user; a non-superuser's per-App roles are capped at their own role on that App, and only a superuser may grant `full`, else 403). `MachineTokenStore.authorize()` (`src/latarnia/auth/tokens.py`) is the single validation for Machine Tokens, used by `JWTAuthMiddleware` and the MCP Gateway. On every use it checks signature/expiry, that the token's record exists and is not revoked (DB lookup), and that its owner exists and is active; it then returns a copy of the claims capped at the owner's current role: `super` only while the owner is still a superuser, and each `apps[app]` the lower of the token's role and the owner's current role on that App. A token therefore never outranks its owner, even after the owner is demoted
 - **API route access** (T-0032): the middleware above only authenticates; each `/api/*` route in `src/latarnia/main.py` also checks the caller's role, as a FastAPI dependency in the route decorator (it runs before the handler, so its 403 cannot become a 500). The rule is the same for a browser session and a Machine Token (whose claims are already capped at the owner's role):
@@ -560,7 +560,7 @@ sequenceDiagram
 
 ### Development Environment
 ```
-localhost (Caddy self-signed TLS, port from {ENV}_DOMAIN config)
+localhost (Caddy self-signed TLS; dev always uses `localhost`)
 └── forward_auth → localhost:8000 (/auth/verify — added Scope 2)
 localhost:8000 (Main Dashboard + API + MCP Gateway at /mcp)
 ├── localhost:<allocated> (Service App REST servers — internal only, process_manager.port_range)
@@ -609,7 +609,7 @@ Prerequisite: sudo loginctl enable-linger {user}
 ## Performance Considerations
 
 ### Resource Optimization
-- Manual refresh pattern (no auto-updates)
+- Manual refresh pattern (no polling; only the activity feed is pushed, to Superusers)
 - TTL-based Streamlit cleanup
 - Redis Streams with a capped recent-events list
 

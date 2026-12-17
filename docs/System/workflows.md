@@ -151,13 +151,13 @@ sequenceDiagram
     API-->>Dash: Streamlit URL
     Dash-->>User: Open modal with iframe to Streamlit
 
-    User->>Dash: Interact with Streamlit iframe
-    Dash->>API: POST /api/apps/{id}/streamlit/touch
+    User->>Dash: Keep the modal open
+    Dash->>API: POST /api/apps/{id}/streamlit/touch (timer, every 60 s while the modal is open)
     Note right of StMgr: TTL timer resets on each touch
 
     Note over User,StApp: Service App Lifecycle Buttons (start / stop / restart)
 
-    User->>Dash: Click start/stop/restart button on service app card
+    User->>Dash: Click start/stop/restart button in the Service App's Details modal
     Dash->>API: POST /api/apps/{id}/process/{action}
     Note right of API: require_app_full: role full on the App, else 403<br/>(buttons are hidden from callers without it)
     API->>API: pick_launcher(app_entry)<br/>os + type → launcher
@@ -490,7 +490,7 @@ sequenceDiagram
     end
 
     Note over Operator,DB: Token management
-    Operator->>Auth: GET /api/auth/tokens  →  list active tokens (no plaintext values)
+    Operator->>Auth: GET /api/auth/tokens  →  list the caller's tokens, including revoked and expired ones (no plaintext values)
     Operator->>Auth: DELETE /api/auth/tokens/{id}  →  set revoked_at = now()
 ```
 
@@ -520,8 +520,7 @@ sequenceDiagram
     else Valid
         GW->>GW: Extract app_scope from the owner-capped claims (ContextVar per connection)
         Note over GW: Tool list filtered to apps the token has access to
-        GW->>AppMCP: Connect to app MCP server\nX-Latarnia-App-Role: <role_from_scope>
-        GW-->>Agent: SSE stream open; aggregated tool list (scoped)
+        GW-->>Agent: SSE stream open; aggregated tool list (scoped, from the in-memory Tool Index)
 
         Agent->>GW: call_tool(app.tool_name, args)
         GW->>GW: Check token has access to app
@@ -573,7 +572,7 @@ flowchart TD
     Request([Incoming HTTPS request]) --> RouteMatch{Route match?}
 
     RouteMatch -- "/auth/*" --> PublicLatarnia[Proxy to Latarnia :8000<br/>no auth check]
-    RouteMatch -- "/api/* and /mcp/*" --> NoFwd[Proxy to Latarnia :8000<br/>NO forward_auth; JWTAuthMiddleware / MCP Gateway<br/>accept a Bearer JWT or a session]
+    RouteMatch -- "/api/* and /mcp/*" --> NoFwd[Proxy to Latarnia :8000<br/>NO forward_auth; JWTAuthMiddleware accepts a Bearer JWT or a session,<br/>MCP Gateway a Bearer JWT only]
     RouteMatch -- "/apps/name/public_route*<br/>(public_routes in manifest)" --> PublicApp[Strip /apps/name, strip X-Latarnia-* headers,<br/>proxy to App port, no auth]
     RouteMatch -- "/apps/name/*" --> ForwardAuth[forward_auth to /auth/verify<br/>X-Latarnia-App: name]
     RouteMatch -- "/* catch-all (dashboard, /docs)" --> ForwardAuthCatchAll[forward_auth to /auth/verify]
