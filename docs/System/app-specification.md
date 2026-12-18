@@ -82,11 +82,11 @@ Each app must include a `latarnia.json` file in its root directory:
 - **config.logs_dir**: *Deprecated as of P-0005 Scope 4.* The field still parses for backward compat but is ignored — no `--logs-dir` CLI argument is passed. Apps should log to stdout/stderr; the platform routes that to journald (Linux) or to a subprocess log file (Darwin dev).
 - **config.data_dir**: Boolean, if app receives the data_dir argument (default: false)
 - **config.auto_start**: Boolean, start on main app startup (default: false)
-- **config.restart_policy**: `"always"`, `"on-failure"`, `"never"` (default: `"on-failure"` since P-0005 Scope 1). `"never"` maps to systemd's `Restart=no` in the generated unit.
+- **config.restart_policy**: `"always"`, `"on-failure"`, `"never"` (default: `"on-failure"` since P-0005 Scope 1). `"never"` maps to systemd's `Restart=no` in the generated unit. Source of truth: the `restart_policy` pattern of `AppConfig` in `src/latarnia/managers/app_manager.py`.
 - **config.redis_streams_publish**: Array of stream names this app publishes to (default: []). Each stream can have at most one publisher.
 - **config.redis_streams_subscribe**: Array of stream names this app subscribes to (default: []). Consumer groups are created per subscribing app.
 - **config.requires_secrets**: Array of environment-variable names the app needs at runtime (default: []). The platform injects matching values from `/opt/latarnia/{env}/secrets.env` into the app's process environment at launch (P-0006). The platform refuses to start the app if any declared name is missing from the master file. See the "Secrets" section below for the operator-side contract.
-- **config.public_routes**: Array of path-prefix strings (default: []). Each prefix is served by Caddy without `forward_auth` — fully anonymous, identity headers stripped. The app receives the path with `/apps/{name}` removed (e.g. `/apps/x/b/foo` → `/b/foo`). Validation rules: each entry must start with `/`; entries that are exactly `/`, are empty, or are exactly a reserved path (`/health`, `/openapi.json`) are dropped with a WARNING log — the app still starts and the Caddyfile is unaffected for those entries. Only exact matches are checked: a prefix such as `/h` or `/health/` is accepted and would make the health endpoint public, so do not declare one. Changes take effect on a platform restart, or on the next app discovery if the Manifest `version` changed. `/b/` is the platform convention for public bundles (see Path Conventions above).
+- **config.public_routes**: Array of path-prefix strings (default: []). Each prefix is served by Caddy without `forward_auth` — fully anonymous, identity headers stripped. The app receives the path with `/apps/{name}` removed (e.g. `/apps/x/b/foo` → `/b/foo`). Validation rules: each entry must start with `/`; entries that are exactly `/`, are empty, or are exactly a reserved path (`/health`, `/openapi.json`; source of truth: `_RESERVED` in `src/latarnia/managers/app_manager.py`) are dropped with a WARNING log — the app still starts and the Caddyfile is unaffected for those entries. Only exact matches are checked: a prefix such as `/h` or `/health/` is accepted and would make the health endpoint public, so do not declare one. Changes take effect on a platform restart, or on the next app discovery if the Manifest `version` changed. `/b/` is the platform convention for public bundles (see Path Conventions above).
 - **install.setup_commands**: Shell commands to run during installation
 - **events.publishes** / **events.subscribes**: documentation-only; the platform does not read them (see the Redis Integration section). Use `config.redis_streams_publish` / `config.redis_streams_subscribe` for platform-managed messaging.
 - **requires**: Array of dependency objects. Each declares a required app and minimum version. If any dependency is unmet at discovery time, the app will not be registered.
@@ -174,6 +174,8 @@ An App's API docs are platform pages, never part of the App's own URL space. The
 - Returns array of available resource names
 - Each resource must have corresponding REST API endpoint
 - Resource names should be plural nouns
+- Do not use a resource name or item id that is empty, `.` or `..`, or contains `/`. The platform never calls your App outside `/api/{resource}[/{id}]`: it answers 404 for `.` and `..`, but the router reads an encoded `/` in a resource name as the separator before an item id, and an empty item id as the list, so such names reach the wrong endpoint of your App
+- Everything your App returns (keys, values, ids, names) is escaped, so HTML in a value is displayed, not rendered; only image fields become an image (see Data Field Conventions)
 
 ### REST API Endpoints (Optional)
 
@@ -241,21 +243,11 @@ If app exposes `/ui`, it must implement corresponding REST endpoints:
   "date_created": 1704067200
   ```
 
-- **mermaid_**: Mermaid diagram markdown
-  - Example: 
-```json
-"mermaid_graph": 
-"xychart
-    title \"energy consumption\"
-    x-axis [jan, feb, mar, apr]
-    y-axis \"KWh\" 1000 --> 5000
-    line [900, 1200, 1900, 4800]"
-```
-  
 #### Other Field Types
-- **Arrays/Lists**: Rendered as tables
-- **Objects**: Rendered as nested forms
-- **Strings/Numbers**: Rendered as text fields
+- **Image fields** (`img_*`, `*_image`, `image`) with an `http…` or `data:` value: shown as an image thumbnail; any other value is shown as text
+- **Arrays/Lists**: an "N items" badge in tables; in the detail view a list of objects is a sub-table and a list of other values is comma-separated text
+- **Objects**: an "N fields" badge
+- **Strings/Numbers**: shown as text (long values truncated)
 
 ### Error Response Format
 
@@ -293,7 +285,7 @@ platform (403) before your app sees the request.
 | Header | Always present? | Values | Meaning |
 |--------|-----------------|--------|---------|
 | `X-Latarnia-User` | yes (on authenticated requests) | user id (UUID) | The signed-in user. |
-| `X-Latarnia-App-Role` | yes (on authenticated requests) | `none` \| `webUI-low` \| `webUI-med` \| `webUI-full` \| `full` | The caller's role **for your app**. |
+| `X-Latarnia-App-Role` | yes (on authenticated requests) | `none` \| `webUI-low` \| `webUI-med` \| `webUI-full` \| `full` | The caller's role **for your app** (source of truth: `ROLE_VALUES` in `src/latarnia/auth/roles.py`). |
 | `X-Latarnia-Is-Super` | yes (on authenticated requests) | `true` \| `false` | Whether the user is the platform superuser (treated as `full`). |
 
 **Role semantics** (your app decides what each level means):
@@ -1261,7 +1253,7 @@ App's environment.
 |---|---|---|
 | `LATARNIA_TOTP_ENC_KEY` | 32-byte base64 AES-256-GCM key encrypting TOTP secrets at rest. Missing → TOTP setup/login fail (logged once at startup). | all |
 | `LATARNIA_JWT_SECRET` | HS256 signing secret for machine tokens. Missing → token issuance/validation fail. | all |
-| `LATARNIA_DEV_TOTP_BYPASS` | **dev only.** Set truthy (`1`, `true`, `yes`, `on`) to make TOTP validation accept any 6-digit code, so browser test automation can log in. See below. | `dev` only |
+| `LATARNIA_DEV_TOTP_BYPASS` | **dev only.** Set truthy (`1`, `true`, `yes`, `on`; `_TRUTHY` in `src/latarnia/auth/dev_bypass.py`) to make TOTP validation accept any 6-digit code, so browser test automation can log in. See below. | `dev` only |
 
 #### `LATARNIA_DEV_TOTP_BYPASS` (T-0010)
 
@@ -1403,6 +1395,7 @@ Apps with `has_web_ui: true` serve their own HTTP-based web UI on their assigned
 - Serve HTML on `GET /` (the web UI root)
 - All assets (CSS, JS, images) must use relative paths (not absolute `/` paths)
 - The app does NOT know about the `/apps/{app_name}/` prefix — the platform strips it
+- The web UI shares the platform's origin, so a script in it runs with the viewer's session: the app must escape everything it renders
 
 ### Platform Behavior
 - `GET /apps/crm/dashboard` → proxied to `http://localhost:{port}/dashboard`

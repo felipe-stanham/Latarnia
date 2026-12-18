@@ -139,6 +139,7 @@ sequenceDiagram
     SvcApp-->>API: Resource data (JSON)
     API-->>Dash: Rendered HTML table
     Dash-->>User: Display table in modal
+    Note right of Dash: App data is escaped by the proxy renderer and the dashboard;<br/>the App is only called at /api/{resource}[/{id}] (404 for a . or .. segment)
 
     Note over User,StApp: Streamlit App UI Flow
 
@@ -152,7 +153,7 @@ sequenceDiagram
     Dash-->>User: Open modal with iframe to Streamlit
 
     User->>Dash: Keep the modal open
-    Dash->>API: POST /api/apps/{id}/streamlit/touch (timer, every 60 s while the modal is open)
+    Dash->>API: POST /api/apps/{id}/streamlit/touch (timer while the modal is open)
     Note right of StMgr: TTL timer resets on each touch
 
     Note over User,StApp: Service App Lifecycle Buttons (start / stop / restart)
@@ -446,7 +447,7 @@ sequenceDiagram
     Note right of Caddy: App receives role header;<br/>may adjust content accordingly
 ```
 
-Every `/api/*` route also checks the caller's role (Superuser only, role `full` on the App, or any role but `none`), and listings return only the Apps the caller can see. The rule, the dependencies and the completeness test are in [architecture.md](architecture.md), "API route access". Role assignment is managed via `GET /api/auth/roles`, `GET /api/auth/roles/all` (superuser only), and `POST /api/auth/roles/{app}` (superuser only). The `RoleStore` (`src/latarnia/auth/roles.py`) reads and writes the `app_roles` table; default effective role for any unassigned (user, app) pair is `none`.
+Every `/api/*` route also checks the caller's role (Superuser only, role `full` on the App, or any role but `none`), and listings return only the Apps the caller can see (the activity feed only Apps where the caller holds `full`). The rule, the dependencies and the completeness test are in [architecture.md](architecture.md), "API route access". Role assignment is managed via `GET /api/auth/roles`, `GET /api/auth/roles/all` (superuser only), and `POST /api/auth/roles/{app}` (superuser only). The `RoleStore` (`src/latarnia/auth/roles.py`) reads and writes the `app_roles` table; default effective role for any unassigned (user, app) pair is `none`.
 
 ## 11. JWT Machine Token Issuance and API Call
 

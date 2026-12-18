@@ -263,8 +263,8 @@ class Platform:
             self.monkeypatch.setattr(
                 m.token_store, "authorize", lambda raw: claims if raw == "tok" else None)
             return {"Authorization": "Bearer tok"}
-        user = {"id": "u-session", "username": "u", "is_active": True,
-                "is_superuser": superuser}
+        user = self.user = {"id": "u-session", "username": "u", "is_active": True,
+                            "is_superuser": superuser}
         self.monkeypatch.setattr(
             m.session_store, "validate_session",
             lambda token: "u-session" if token == "sess" else None)
@@ -643,6 +643,30 @@ def test_unknown_app_is_404_on_app_routes(platform, kind):
         wrong = _wrong_status(platform, app_routes, headers, "missing-id", lambda route: 404)
         assert wrong == []
     assert platform.calls() == []
+
+
+# ---------------------------------------------------------------------------
+# T-0033: a user who is not active has no session
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("superuser, route", [
+    (False, ("GET", "/api/apps")),
+    (True, ("GET", "/api/apps")),
+    (True, ("GET", "/api/system/metrics")),   # Superuser-only
+])
+def test_inactive_user_has_no_session(platform, superuser, route):
+    # The session row is still valid (it passes the middleware gate); only
+    # `users.is_active` is false, however it got there. No role, not even a
+    # Superuser's, is read from that session.
+    headers = platform.caller("session", superuser=superuser, roles={"app_a": "full"})
+    platform.user["is_active"] = False
+    response = platform.send(route, headers)
+    assert response.status_code in (401, 403)
+    assert "app_a" not in response.text
+    assert platform.calls() == []
+
+    platform.user["is_active"] = True
+    assert platform.send(route, headers).status_code == 200
 
 
 def test_no_session_and_no_token_is_401_everywhere(platform):
