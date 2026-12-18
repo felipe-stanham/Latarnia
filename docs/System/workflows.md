@@ -139,6 +139,7 @@ sequenceDiagram
     SvcApp-->>API: Resource data (JSON)
     API-->>Dash: Rendered HTML table
     Dash-->>User: Display table in modal
+    Note right of Dash: App data is escaped by the proxy renderer and the dashboard;<br/>a resource or id that is empty, . , .. or contains / gets 404 without a request to the App
 
     Note over User,StApp: Streamlit App UI Flow
 
