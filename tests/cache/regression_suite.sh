@@ -42,6 +42,9 @@ bash tests/cache/t32_run.sh 001 002 003 004 005 006 007 008 || RC=1
 #    T-0035 (test_audit_line_whatever_the_log_level): 001-006; 007 (existing tests unchanged + full
 #    suite) is task-time only, the suite runs in 1).
 bash tests/cache/t35_run.sh 001 002 003 004 005 006 || RC=1
+#    T-0033 (test_dashboard_never_renders_app_text, test_ui_proxy_and_inactive_session): 009 (negative
+#    control against the code before T-0033) and the suite are task-time only.
+bash tests/cache/t33_run.sh 001 002 003 004 005 006 007 008 010 || RC=1
 #    Entries with no pytest test: linger, Combined Health, Web Dashboard, Streamlit, MCP Gateway, MCP SSE.
 PYTHONPATH=src "$PY" tests/cache/regression_core.py 2>/dev/null || RC=1
 # 4) Dashboard JS function entries
