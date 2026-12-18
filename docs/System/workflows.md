@@ -148,8 +148,14 @@ sequenceDiagram
     Note right of API: role full on the App required (403 otherwise);<br/>the dashboard shows Launch and View Logs only to such callers
     API->>StMgr: Launch or get existing instance
     StMgr->>StApp: Spawn streamlit process (if needed)
-    StMgr-->>API: {url, port, pid, status}
-    API-->>Dash: Streamlit URL
+    Note right of StMgr: Runs in a worker thread; waits until the App's port answers<br/>(at most STARTUP_TIMEOUT_SECONDS in streamlit_manager.py).<br/>Running only once the port answers
+    alt port answers
+        StMgr-->>API: {url, port, pid, status}
+        API-->>Dash: Streamlit URL
+    else timeout or early exit
+        StMgr->>StMgr: Stop process, release port, App back to discovered, log ERROR with App log file
+        API-->>Dash: 500
+    end
     Dash-->>User: Open modal with iframe to Streamlit
 
     User->>Dash: Keep the modal open

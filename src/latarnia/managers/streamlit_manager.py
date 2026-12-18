@@ -4,6 +4,7 @@ Streamlit App Manager with TTL-based process management
 Manages Streamlit app processes with automatic cleanup after inactivity.
 """
 import logging
+import socket
 import subprocess
 import psutil
 import time
@@ -11,6 +12,11 @@ from pathlib import Path
 from typing import Optional, Dict
 from datetime import datetime, timedelta
 from threading import Thread, Lock
+
+
+# How long a launch waits for the App's port to accept connections.
+STARTUP_TIMEOUT_SECONDS = 30
+_STARTUP_POLL_SECONDS = 0.25
 
 
 class StreamlitManager:
@@ -125,6 +131,17 @@ class StreamlitManager:
                     'command': ' '.join(cmd)
                 }
                 
+                self.logger.info(f"Started Streamlit app {app_id} (PID: {process.pid}, Port: {port}), waiting for the port")
+                
+                # Wait until the App answers; the dashboard opens it right after this returns
+                failure = self._wait_for_port(process, port)
+                if failure:
+                    self._cleanup_app(app_id)
+                    self.logger.error(
+                        f"Streamlit app {app_id} {failure}; see {log_file}"
+                    )
+                    return None
+                
                 # Update app registry
                 app.runtime_info.assigned_port = port
                 app.runtime_info.process_id = str(process.pid)
@@ -139,9 +156,6 @@ class StreamlitManager:
                 
                 self.logger.info(f"Launched Streamlit app {app_id} (PID: {process.pid}, Port: {port})")
                 
-                # Give Streamlit a moment to start
-                time.sleep(2)
-                
                 return {
                     'url': f"http://localhost:{port}",
                     'port': port,
@@ -155,6 +169,29 @@ class StreamlitManager:
                     del self.processes[app_id]
                 self.port_manager.release_port(app_id)
                 return None
+    
+    def _wait_for_port(self, process: subprocess.Popen, port: int) -> Optional[str]:
+        """
+        Wait until the process accepts connections on `port`.
+        
+        Returns:
+            None once the port answers, else why the launch failed
+        """
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+        while True:
+            exit_code = process.poll()
+            if exit_code is not None:
+                return f"exited with code {exit_code} before answering on port {port}"
+            
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=_STARTUP_POLL_SECONDS):
+                    return None
+            except OSError:
+                pass
+            
+            if time.monotonic() >= deadline:
+                return f"did not answer on port {port} within {STARTUP_TIMEOUT_SECONDS}s"
+            time.sleep(_STARTUP_POLL_SECONDS)
     
     def stop_streamlit_app(self, app_id: str) -> bool:
         """Stop a running Streamlit app"""
