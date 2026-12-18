@@ -5,6 +5,25 @@ Breaking changes per major version: what changes for an existing project, and an
 
 ---
 
+## 1.4.0 (minor — one step, offered by template-sync)
+
+- **Status moves into a front-matter block** at the top of every `I-xxxx.md`, `T-xxxx.md` and `P-xxxx.md`
+  (`id`, `type`, `title`, `status`, `created`, `origin`, `promoted_to`). It is the only place the status
+  lives: the `**Status:**` header line is gone from the templates, and a scope's status is exactly `[ ]`,
+  `[IN PROGRESS]` or `[DONE]` in its project's Scope Summary. New items get it from the `pitch`, `task`
+  and `spec` skills.
+- **Merges use `--no-ff`** (Promotion Flow and hotfixes), so the merge commit names the branch.
+- New **`board`** skill: a read-only HTML page of every work item, built from that status, the branches
+  and the merges.
+
+Step (offered at the end of `template-sync`, step 11 — nothing changes without your yes):
+
+- Add the front-matter to existing work items. The sync reads each item's current status, shows you the
+  mapping in one table for confirmation, and commits it on `dev` separately. Items left without it still
+  work as before; the board lists them under "No readable status".
+
+---
+
 ## 1.3.0 (minor — one manual step)
 
 - **Worktrees move into the repo:** `.claude/worktrees/<branch>` instead of `../<repo>-wt/<branch>`. The old

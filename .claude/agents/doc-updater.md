@@ -114,7 +114,7 @@ python3 docs/System/map/build.py
 - For REST APIs implemented in the scope, verify OpenAPI documentation exists.
 - Keep diagrams high-level and readable. Do not add excessive detail.
 - Never inline deployment targets, hostnames, or credentials into committed docs. Those live in `docs/local/deployment.md` and `.deploy-secrets`.
-- Do NOT touch `INDEX.md` files or work-item status (`[DONE]`, `[x]`). The main session updates those on `dev` after the branch merges.
+- Do NOT touch `INDEX.md` files or work-item status (front-matter `status:`, `[DONE]`, `[x]`). The main session updates those on `dev` after the branch merges.
 - Do NOT commit. The main session commits your changes together with the code.
 
 ## Final Report

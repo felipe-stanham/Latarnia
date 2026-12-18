@@ -26,6 +26,8 @@
 .claude/hooks/stop/template/00-dispatch-shim.sh
 .claude/skills/README.md
 .claude/skills/arch-check/SKILL.md
+.claude/skills/board/SKILL.md
+.claude/skills/board/board.py
 seed .claude/skills/deployment-process/SKILL.md
 .claude/skills/glossary/SKILL.md
 .claude/skills/pitch/SKILL.md

@@ -4,7 +4,10 @@ One-line entry per project. The full project lives at `P-xxxx.md` with its spec 
 
 **Format:** `- [P-xxxx](P-xxxx.md) — [Project Name] — [Status] — [Created date]`
 
-Status values: `[ ] Not Started`, `[IN PROGRESS]`, `[DONE]`.
+Status values: `[ ] Not Started`, `[IN PROGRESS]`, `[DONE]` — front-matter `open`, `in-progress`, `done`.
+
+**Status lives in each file's front-matter** (`status:`); this index is a one-line view of it. Keep the two in step —
+the `board` skill reports every entry that disagrees.
 
 ---
 

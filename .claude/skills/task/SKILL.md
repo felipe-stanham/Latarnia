@@ -93,10 +93,12 @@ Ask for explicit approval before writing the file.
 
 ### 4. Write and index
 
-1. Write `docs/Tasks/T-xxxx.md`.
+1. Write `docs/Tasks/T-xxxx.md`, with its front-matter: `status: open`, `owner:` the output of `git config user.name`, unless the user names someone else,
+   `created:` today, `origin:` the pitch ID (or empty), `promoted_to:` empty. From a pitch, the task keeps
+   the pitch's owner unless the user says otherwise.
 2. Add a one-line entry to `docs/Tasks/INDEX.md` under "Open":
    `- [T-xxxx](T-xxxx.md) — [Task Name] — [ ] Not Started — YYYY-MM-DD`
-3. From a pitch: set the pitch's **Status** to `Promoted → T-xxxx`, and move its entry in
+3. From a pitch: set the pitch's front-matter to `status: promoted` and `promoted_to: T-xxxx`, and move its entry in
    `docs/Pitches/INDEX.md` to "Promoted", marked `[PROMOTED → T-xxxx]`.
 
 ### 5. Commit and push to `dev`
@@ -125,4 +127,4 @@ that worktree.
 - Does not write code or start the Execution Loop.
 - Does not produce a spec package — work that trips a promotion trigger goes to the `spec` skill.
 - Does not shape raw ideas — that is the `pitch` skill's job.
-- Does not update task status after creation — the main session marks `[IN PROGRESS]` / `[DONE]` on `dev`.
+- Does not update task status after creation — the main session sets `status: in-progress` / `done` on `dev`.

@@ -237,6 +237,40 @@ Suggest the user stage and commit on `dev` (keep this message — step 8 searche
 git add -A && git commit -m "chore: sync ClaudeCodeTemplate v{INCOMING_VERSION}"
 ```
 
+### 11. Offer status front-matter for existing work items (from 1.4.0)
+
+Since 1.4.0 the status of every pitch, task and project lives in a front-matter block (CLAUDE.md, "Work
+Artifacts → Status"), which the `board` skill reads. Older files have a `**Status:**` line instead. After
+the sync commit, run:
+
+```bash
+python3 .claude/skills/board/board.py --check
+```
+
+If it lists files as unreadable, offer **once** to add the front-matter. Never do it without the user's yes.
+On yes, for each listed file:
+
+1. Read the status it has today — its `**Status:**` line, its Scope Summary, its `INDEX.md` entry — and
+   map it. Anything not in this table: ask the user; never guess.
+
+   | Today | `status` |
+   |---|---|
+   | pitch: Draft / Ready for Promotion / Promoted → X / Archived | `draft` / `ready` / `promoted` (+ `promoted_to: X`) / `archived` |
+   | task, project: `[ ]` or Not Started / `[IN PROGRESS]` / `[DONE]` | `open` / `in-progress` / `done` |
+   | task: `[PROMOTED → P-xxxx]` | `promoted` (+ `promoted_to: P-xxxx`) |
+   | task, project: SUPERSEDED | `superseded` |
+
+2. Show the user one table — file, what it says today, the proposed `status` — and wait for their
+   confirmation; they may correct any row, and name an owner for any of them (since 1.5.0).
+3. Write the block at the top of the file (`id`, `type`, `title` from the H1, `status`, `owner` only if
+   the user gave one in step 2 — never guessed, `created` from its Created/Date line, `origin`, `promoted_to`). Remove `**Status:**` from the header; any note that
+   was next to it ("32/32 PASS", "deployed to tst") moves into the body. In a `P-xxxx.md`, leave each
+   Scope Summary Status cell as exactly `[ ]`, `[IN PROGRESS]` or `[DONE]` (notes move to the scope's
+   section) and remove the per-scope `**Status:**` lines.
+4. Commit on `dev`, separately from the sync: `git commit -m "docs: add status front-matter to work items"`.
+5. Run `--check` again and report what it still lists (contradictions with branches, merges or
+   `INDEX.md`). Do not fix those here: they are the user's to decide.
+
 ---
 
 ## Rules
@@ -247,3 +281,4 @@ git add -A && git commit -m "chore: sync ClaudeCodeTemplate v{INCOMING_VERSION}"
 - If `python3` is not available, stop and tell the user — do not hand-edit `settings.json`.
 - If the clone/pull fails (no network, auth issue), stop and report the error clearly.
 - Equal versions are not a reason to skip the repair checks.
+- Never add or change the status of a work item without the user's confirmation (step 11).

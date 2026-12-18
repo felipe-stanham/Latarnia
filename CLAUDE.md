@@ -1,4 +1,4 @@
-<!-- TEMPLATE VERSION: 1.3.0 -->
+<!-- TEMPLATE VERSION: 1.5.1 -->
 <!-- DO NOT EDIT — managed by ClaudeCodeTemplate -->
 <!-- Project-specific instructions go in docs/SYSTEM.md -->
 
@@ -35,7 +35,7 @@
   - `docs/Tasks/INDEX.md` — open and completed ad-hoc tasks (`T-xxxx.md`)
   - `docs/Projects/INDEX.md` — active and completed projects (`P-xxxx.md`)
 - Never load individual project, task, or pitch files unless the user specifies which one to work on. Never load the indexes at session startup — load them only when the user asks "what's open" or to pick something to work on.
-- When a project's final scope is marked `[DONE]`, update its entry in `docs/Projects/INDEX.md` to reflect completed status.
+- When a project's final scope is marked `[DONE]`, set the project's `status: done` and update its entry in `docs/Projects/INDEX.md`.
 - If creating a new docs/SYSTEM.md or INDEX files, use templates at `docs/templates/`.
 
 ## Ubiquitous Language
@@ -82,11 +82,40 @@ There are three kinds of work artifact, ordered by maturity:
 
 All three are planning artifacts: they live on `dev` and are committed and pushed as they are written (see "Checkouts and Worktrees").
 
+### Status
+
+Each `I-xxxx.md`, `T-xxxx.md` and `P-xxxx.md` starts with a front-matter block — the **only** place its status lives:
+
+```yaml
+---
+id: T-0012
+type: task
+title: Short name of the work
+status: in-progress
+owner: Jane Doe
+created: 2026-12-15
+origin: I-0004
+promoted_to:
+---
+```
+
+| `type` | `status` |
+|---|---|
+| `pitch` | `draft`, `ready`, `promoted`, `archived` |
+| `task` | `open`, `in-progress`, `done`, `promoted`, `superseded` |
+| `project` | `open`, `in-progress`, `done`, `superseded` |
+
+- One-line `key: value` pairs only. Notes ("32/32 PASS", "deployed to tst") go in the body, never in `status`.
+- `owner` is the person who answers for the item. The skill that creates it writes `git config user.name` unless the user names someone else; reassign it on `dev`, like the status. An item without it shows "no owner" on the board — never filled in from git.
+- A project's scopes keep their status in the Status column of its Scope Summary: exactly `[ ]`, `[IN PROGRESS]` or `[DONE]`.
+- The `INDEX.md` entries are a hand-kept view of the same status; they must agree with the front-matter.
+- The `board` skill reads all of this, plus the branches and merges, into one read-only page.
+
 ### Pitches
 
 - A pitch is started by invoking the `pitch` skill with a working title. The skill runs a back-and-forth refinement: clarify the problem, list constraints, define success criteria, identify what's explicitly out of scope.
 - Output is `docs/Pitches/I-xxxx.md` with the refined writeup and a **Recommendation** (Task, Project, or Archive). Add a one-line entry to `docs/Pitches/INDEX.md`.
-- A pitch ends in one of three ways: promoted to a Task, promoted to a Project, or archived (mark as `[ARCHIVED]` in the index with a one-line reason).
+- A pitch ends in one of three ways: promoted to a Task, promoted to a Project, or archived (`status: archived`, and `[ARCHIVED]` in the index with a one-line reason).
 
 ### Promotion: Task → Project
 
@@ -97,11 +126,11 @@ Promote a task to a project (and stop work on the task) when **any** of the foll
 - It requires schema or data-model changes (i.e., any change to `dataModel.md`).
 - It requires a new external service, API, or integration.
 
-When promoting (the `spec` skill does this): create `P-xxxx.md` and the spec package, link the originating `T-xxxx.md` from the project's spec, mark the task `[PROMOTED → P-xxxx]` in `docs/Tasks/INDEX.md`, and stop further work on the task file. Do not delete the task — it is the historical record of how the project started.
+When promoting (the `spec` skill does this): create `P-xxxx.md` and the spec package, link the originating `T-xxxx.md` from the project's spec, set the task's `status: promoted` and `promoted_to: P-xxxx`, mark it `[PROMOTED → P-xxxx]` in `docs/Tasks/INDEX.md`, and stop further work on the task file. Do not delete the task — it is the historical record of how the project started.
 
 ### Promotion: Pitch → Task or Project
 
-The `pitch` skill applies the same four triggers above at the end of refinement and **recommends** the next step; it does not create the next artifact. If none fire, it recommends a Task and the `task` skill performs the promotion; if any fire, it recommends a Project and the `spec` skill performs it. The promoting skill sets the pitch to `Promoted → T-xxxx / P-xxxx` and updates `docs/Pitches/INDEX.md`.
+The `pitch` skill applies the same four triggers above at the end of refinement and **recommends** the next step; it does not create the next artifact. If none fire, it recommends a Task and the `task` skill performs the promotion; if any fire, it recommends a Project and the `spec` skill performs it. The promoting skill sets the pitch's `status: promoted` and `promoted_to: T-xxxx / P-xxxx`, and updates `docs/Pitches/INDEX.md`.
 
 ### Definition of Ready
 
@@ -240,20 +269,20 @@ main (production-ready)
 | Spec or task edits during implementation (after `BLOCKED:`) | `dev` (primary checkout), then `git merge dev` into the task/scope branch | main session |
 | Code + `docs/System` updates | the task/scope branch | main session (Execution Loop) |
 | `docs/System` corrections with no code change (from `docs-audit`) | `dev` (primary checkout) | main session |
-| Status (`[IN PROGRESS]`, `[DONE]`, `[x]`), INDEX status, tests promoted into `TESTS.md` | `dev`, right after the branch merges | main session |
+| Status (front-matter `status:`, Scope Summary `[IN PROGRESS]` / `[DONE]`, `[x]`), INDEX status, tests promoted into `TESTS.md` | `dev`, right after the branch merges | main session |
 
 ### Rules
 
 - Scope and task branches are created from `dev`. Never branch off another scope or task branch.
 - **Never commit code to `dev`.** Every code change — however small — gets a `T-xxxx.md` (via the `task` skill) and a `task-T-xxxx-*` branch. *Enforced by* `04-task-before-code.sh`.
 - **Never commit directly to `main` or `tst`.** They receive merges only. *Enforced by* `02-protected-branch.sh`: committing, merging, or pushing to `main`/`master`/`tst` asks for your approval — that approval is the promotion or hotfix authorization.
-- **Hotfix (rare):** only when the user explicitly says "hotfix" and the change cannot wait for a normal promotion cycle. The `task` skill creates `T-xxxx.md` on `dev` with `Base: main` (or `tst`) → branch `task-T-xxxx-hotfix-<desc>` from that base → normal Execution Loop → merge into the base (approval prompt) → merge the same branch into `dev`. Note the hotfix in the commit message. No edits directly on `main`/`tst`, ever.
+- **Hotfix (rare):** only when the user explicitly says "hotfix" and the change cannot wait for a normal promotion cycle. The `task` skill creates `T-xxxx.md` on `dev` with `Base: main` (or `tst`) → branch `task-T-xxxx-hotfix-<desc>` from that base → normal Execution Loop → merge into the base with `--no-ff` (approval prompt) → merge the same branch into `dev` with `--no-ff`. Note the hotfix in the commit message. No edits directly on `main`/`tst`, ever.
 
 ### Promotion Flow
 
-1. **Task/scope → `dev`:** When the Execution Loop finishes (review passed, tests executed and passed, docs updated, branch pushed), merge the branch into `dev`. Then, on `dev`: mark the task/scope `[DONE]`, update its INDEX entry, promote critical acceptance criteria into `TESTS.md`, and push. Then remove the worktree and delete the branch: `git worktree remove .claude/worktrees/<branch> && git branch -d <branch>` (and `git push origin --delete <branch>` if it was pushed).
-2. **`dev` → `tst`:** When the project is complete (all scopes `[DONE]`), on `dev`: run regression tests (`tester`) and the `docs-audit` agent. Resolve every difference it reports (see "Documentation"). When both are clean, merge `dev` into `tst` and deploy to `tst` targets for validation.
-3. **`tst` → `main`:** After I review and approve on `tst`, merge `tst` into `main`. Deploy to `prd` targets.
+1. **Task/scope → `dev`:** When the Execution Loop finishes (review passed, tests executed and passed, docs updated, branch pushed), merge the branch into `dev` with `git merge --no-ff <branch>`: the merge commit names the branch, which is how the `board` skill finds it after the branch is deleted (a fast-forward leaves no trace). Then, on `dev`: set the task's `status: done` (a scope: `[DONE]` in the Scope Summary, and the project's `status: done` after its last scope), update its INDEX entry, promote critical acceptance criteria into `TESTS.md`, and push. Then remove the worktree and delete the branch: `git worktree remove .claude/worktrees/<branch> && git branch -d <branch>` (and `git push origin --delete <branch>` if it was pushed).
+2. **`dev` → `tst`:** When the project is complete (all scopes `[DONE]`), on `dev`: run regression tests (`tester`) and the `docs-audit` agent. Resolve every difference it reports (see "Documentation"). When both are clean, merge `dev` into `tst` (`git merge --no-ff dev`) and deploy to `tst` targets for validation.
+3. **`tst` → `main`:** After I review and approve on `tst`, merge `tst` into `main` (`git merge --no-ff tst`). Deploy to `prd` targets.
 
 ---
 
@@ -276,7 +305,7 @@ Make sure to follow the latest documentation when coding:
 
 How every task or scope is built. The main session runs it from the task/scope worktree and orchestrates the agents; it does **not** write production code itself — all code changes go through the `implementer`, including small ones.
 
-1. **Ready:** confirm the branch matches the work item (`task-T-xxxx-*` / `scope-P-xxxx-N-*`) and the item meets the Definition of Ready. On `dev`, mark it `[IN PROGRESS]` and push.
+1. **Ready:** confirm the branch matches the work item (`task-T-xxxx-*` / `scope-P-xxxx-N-*`) and the item meets the Definition of Ready. On `dev`, set it in progress — a task's `status: in-progress`; a scope's `[IN PROGRESS]` in the Scope Summary, and its project's `status: in-progress` — and push.
 2. **Implement:** invoke `implementer` (sonnet · xhigh) with the work-item path.
    - `BLOCKED: <question>` → ask the user, update the spec/task on `dev` in the primary checkout, push, `git merge dev` into the branch, re-invoke.
 3. **Review:** invoke `code-reviewer` (opus · xhigh). BLOCK → rework.
@@ -315,11 +344,12 @@ Do not commit until the review passes.
 
 ## Progress Tracking
 
-- `P-xxxx.md`, `T-xxxx.md`, and `I-xxxx.md` are the single source of truth for the status of their work item. Keep them current.
+- The front-matter of `P-xxxx.md`, `T-xxxx.md`, and `I-xxxx.md` is the single source of truth for the status of its work item (see "Work Artifacts → Status"). Keep it current.
 - Status is updated on `dev` (primary checkout), not on task/scope branches — parallel scopes would otherwise conflict on the same Scope Summary table.
-- Scope/task status: `[ ]` → `[IN PROGRESS]` (when the Execution Loop starts) → `[DONE]` (after the branch merges). Mark sub-items `[x]` at the same time.
+- Task status: `open` → `in-progress` (when the Execution Loop starts) → `done` (after the branch merges). Scope status in the Scope Summary: `[ ]` → `[IN PROGRESS]` → `[DONE]`, at the same moments. Mark sub-items `[x]` at the same time.
 - Never mark a Scope `[DONE]` unless its tests have been **executed and passed** (not just reviewed).
 - When a P/T/I file's top-level status changes (e.g., a project finishes, a task is promoted, a pitch is archived), update its one-line entry in the corresponding `INDEX.md` in the same commit. The indexes are a derived view but must not drift from the files they list.
+- To see every work item at once — what needs your input, what is ready, what waits for `tst` or `main`, and every contradiction between status, branches, merges and INDEX — run the `board` skill. It is read-only.
 
 ---
 

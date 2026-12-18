@@ -9,6 +9,45 @@ heading per release, matching line 1 of `CLAUDE.md`.
 
 ---
 
+## 1.5.1 — 2026-12-18
+
+- **Board finds items merged by fast-forward:** work merged before 1.4.0 (fast-forward, branch deleted)
+  no longer piles up in "On dev" as a contradiction. When no merge commit names its branch, a `done` task
+  or `[DONE]` scope is placed by the newest commit on `dev` whose subject names its ID (`feat(T-0014): …`,
+  `docs(T-0024, T-0025): …`, `feat(P-0006 scope 2): …`; a scope with none uses its project's commits), in
+  the highest of dev / tst / main that contains it. The card shows "found by commit, no merge", and
+  `--check` prints it next to the item. Merge commits still win; nothing to do in your project.
+
+## 1.5.0 — 2026-12-17
+
+- **Owner on the board:** work items take an optional `owner:` in their front-matter. The `pitch`, `task`
+  and `spec` skills fill it with `git config user.name` (or whoever you name), and a task or project keeps
+  the owner of the pitch it came from. The board shows the owner on every card ("no owner" when there is
+  none — never guessed from git), adds an Owner filter next to the repo filter, and `--check` lists the
+  owner of each item. Existing items need nothing: add `owner:` on `dev` when you want it to show.
+
+## 1.4.2 — 2026-12-17
+
+- **`board` skill keeps the page current:** it now starts the board with `--open --watch` in the
+  background, so the open tab refreshes every 30 s while the session lasts, and it does not start a
+  second watcher for the same repos. `--check` also prints the board as text, which the skill uses to
+  summarize what needs your input, what is ready and what is waiting for `tst` or `main`.
+
+## 1.4.1 — 2026-12-17
+
+- **Agents README:** the "When invoked" column now uses the Execution Loop's own step numbers from
+  `CLAUDE.md` (implementer 2 and 5, code-reviewer 3, tester 4, doc-updater 6) instead of counting from 1.
+
+## 1.4.0 — 2026-12-17
+
+- **`board` skill (new):** one read-only page with every pitch, task and project — Shaping, Ready to
+  promote, Needs your input, Ready for coding, In progress, On dev, On tst, In production — plus what
+  is waiting to reach `tst` or `main`, and every contradiction between status, branches, merges and
+  `INDEX.md`. Works across several repos (`board.py ~/code --open`); `--watch` keeps it current.
+- **Status in front-matter:** each `I-`/`T-`/`P-xxxx.md` starts with `id`, `type`, `title`, `status`,
+  `created`, `origin`, `promoted_to`. `template-sync` offers to add it to your existing items.
+- **`git merge --no-ff`** in the Promotion Flow, so every merge stays traceable after its branch is deleted.
+
 ## 1.3.0 — 2026-11-23
 
 - **Worktrees inside the repo**, in `.claude/worktrees/<branch>` (gitignored), instead of a sibling

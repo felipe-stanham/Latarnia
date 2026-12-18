@@ -112,7 +112,8 @@ Before writing, check the four promotion triggers from CLAUDE.md ("Promotion: Ta
 
 Write the file to `docs/Pitches/I-xxxx.md`:
 1. Use the next sequential ID from `docs/Pitches/INDEX.md`. If the folder doesn't exist yet, create it and start at `I-0001`.
-2. Write the pitch using the template below. Status: `Ready for Promotion` (or `Archived`).
+2. Write the pitch using the template below, with `status: ready` in the front-matter (or `archived`) and
+   `owner:` the output of `git config user.name`, unless the user names someone else.
 3. Add a one-line entry to `docs/Pitches/INDEX.md` under the "Open" section (or "Archived", with a one-line reason). Format: `- [I-xxxx](I-xxxx.md) — [Working Title] — [one-line summary] — [Date]`. If `INDEX.md` doesn't exist, create it from `docs/templates/PITCH_INDEX.template.md` (if present) or from a minimal header.
 4. Commit and push to `dev`: `git add docs/ && git commit -m "docs(pitches): add I-xxxx <title>" && git push`.
 5. Tell the user the next step: "Run the `task` skill with I-xxxx" or "Run the `spec` skill with I-xxxx" — or nothing, if archived.
@@ -125,12 +126,23 @@ A single markdown document at `docs/Pitches/I-xxxx.md`. No supporting artifacts.
 
 Do not use Mermaid diagrams. The pitch must be readable in a plain text editor.
 
-```markdown
-# Pitch: [Project Name]
+The front-matter is the only place the status lives (the `board` skill reads it): one-line `key: value`
+pairs, `status` one of `draft`, `ready`, `promoted`, `archived`. The skill that promotes the pitch sets
+`status: promoted` and `promoted_to: T-xxxx` / `P-xxxx`. Notes go in the body, never in `status`.
 
-**ID:** I-xxxx
-**Date:** YYYY-MM-DD
-**Status:** Draft | Ready for Promotion | Promoted → T-xxxx / P-xxxx | Archived
+```markdown
+---
+id: I-xxxx
+type: pitch
+title: Project Name
+status: ready
+owner: Name Surname
+created: YYYY-MM-DD
+origin:
+promoted_to:
+---
+
+# Pitch: [Project Name]
 
 ---
 

@@ -88,8 +88,8 @@ Add a one-line entry to `docs/Projects/INDEX.md` under the "Active" section:
 ```
 - [P-xxxx](P-xxxx.md) — [Project Name] — [ ] Not Started — YYYY-MM-DD
 ```
-If the project was promoted from a pitch, set the pitch's **Status** to `Promoted → P-xxxx` and move its entry in `docs/Pitches/INDEX.md` to the "Promoted" section, marked `[PROMOTED → P-xxxx]`.
-If it was promoted from a task, link the task from `spec.md`, mark it `[PROMOTED → P-xxxx]` in `docs/Tasks/INDEX.md` (move it to "Promoted"), and tell the user to stop work on any `task-T-xxxx-*` branch.
+If the project was promoted from a pitch, set the pitch's front-matter to `status: promoted` and `promoted_to: P-xxxx`, and move its entry in `docs/Pitches/INDEX.md` to the "Promoted" section, marked `[PROMOTED → P-xxxx]`.
+If it was promoted from a task, link the task from `spec.md`, set its front-matter to `status: promoted` and `promoted_to: P-xxxx`, mark it `[PROMOTED → P-xxxx]` in `docs/Tasks/INDEX.md` (move it to "Promoted"), and tell the user to stop work on any `task-T-xxxx-*` branch.
 
 ### Step 6 — Commit and push to `dev`
 ```
@@ -235,10 +235,27 @@ The handoff document that Claude Code reads to begin implementation. Always prod
 - Name each scope with a short, intent-revealing label — it becomes part of the Git branch name.
 - Each scope maps to one branch: `scope-P-XXXX-N-<short-description>`, branched from `dev`.
 
+**Status** (read by the `board` skill): the project's lives only in the front-matter — `open`,
+`in-progress`, `done` or `superseded`; `origin:` is the pitch or task it came from, or empty; `owner:` the output of `git config user.name`, unless the user names someone else
+(from a pitch or a task, keep its owner unless the user says otherwise). Each
+scope's lives only in the Status column of the Scope Summary, exactly `[ ]`, `[IN PROGRESS]` or
+`[DONE]` — no notes in that cell, and no per-scope Status line.
+
 ```
+---
+id: P-XXXX
+type: project
+title: Project Name
+status: open
+owner: Name Surname
+created: YYYY-MM-DD
+origin: I-xxxx
+promoted_to:
+---
+
 # P-XXXX: [Project Name]
 
-**Spec:** [spec.md](P-XXXX/spec.md) | **Origin pitch:** [I-xxxx](../Pitches/I-xxxx.md) *(if any)* | **Created:** YYYY-MM-DD | **Status:** [ ] Not Started
+**Spec:** [spec.md](P-XXXX/spec.md) | **Origin pitch:** [I-xxxx](../Pitches/I-xxxx.md) *(if any)*
 
 ## Scope Summary
 
@@ -252,7 +269,6 @@ The handoff document that Claude Code reads to begin implementation. Always prod
 ## Scope 1: [Name]
 
 **Branch:** `scope-P-XXXX-1-short-description`
-**Status:** `[ ]` → `[IN PROGRESS]` → `[DONE]`
 **Depends on:** *(none, or list scope numbers)*
 
 ### Goal
