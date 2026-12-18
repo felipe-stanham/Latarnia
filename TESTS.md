@@ -104,6 +104,12 @@ Critical-path tests for Latarnia. Each test is declarative — Claude Code gener
 
 - **test_streamlit_touch_extends_ttl:** In `StreamlitManager`, add a process entry for `app_id="st-1"` with `last_accessed` set to 5 minutes ago. Call `touch_app("st-1")`. -> The `processes["st-1"]["last_accessed"]` is updated to approximately `datetime.now()` (within 2 seconds).
 
+- **test_streamlit_launch_waits_for_port:** (T-0036) `launch_streamlit_app` with a Streamlit App that binds its port only after 3 s -> the call returns after at least 3 s, the returned port accepts a TCP connection at that moment, the result has `status: running`, and the App Registry shows `running` only from then on (`ready` while waiting).
+
+- **test_streamlit_launch_fails_clean:** (T-0036) A Streamlit App that never binds its port (`STARTUP_TIMEOUT_SECONDS` set to 2), or exits at once with code 1 -> the call returns None (in under 4 s / under 1.5 s); the process is gone, the port is free, the App is not in `processes` and is `discovered` in the App Registry, and exactly one ERROR line names the App and its `-streamlit.log` file. `POST /api/apps/{id}/streamlit/launch` in the same situation -> 500 `Failed to launch Streamlit app`.
+
+- **test_streamlit_launch_event_loop_free:** (T-0036) Platform under uvicorn, a launch whose App binds only after 3 s; while it is pending, `GET /api/apps` with the same caller -> answered in under 0.5 s, before the launch returns. Covered by `tests/unit/test_streamlit_launch.py`; independently by `bash tests/cache/t36_run.sh` (with `x06`, the negative control that must fail against the old blocking route).
+
 ## Port Management
 
 - **test_port_allocation_within_range:** Create `PortManager` with config `port_range.start=8100, port_range.end=8105`. Mock `socket.socket.bind` to succeed. Call `allocate_port("app-1", "service")`. -> Returns a port between 8100 and 8105 inclusive. `app_ports["app-1"]` equals the returned port.

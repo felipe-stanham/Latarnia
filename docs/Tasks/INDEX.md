@@ -37,4 +37,4 @@
 | [T-0033](T-0033.md) | The dashboard never renders App text as HTML; inactive user has no session; UI API proxy stays inside `/api/` | [DONE] |
 | [T-0034](T-0034.md) | The minimal MCP example works with the current `mcp` library | [DONE] |
 | [T-0035](T-0035.md) | Login attempts are recorded whatever the log level | [DONE] |
-| [T-0036](T-0036.md) | Streamlit launch waits until the App answers, without blocking the platform | [IN PROGRESS] |
+| [T-0036](T-0036.md) | Streamlit launch waits until the App answers, without blocking the platform | [DONE] |
