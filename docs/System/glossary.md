@@ -41,7 +41,7 @@ This file is the single source of truth for domain vocabulary across this projec
 
 ### Migration
 
-**Definition:** A SQL file in an App's `migrations/` directory, named with a numeric prefix (e.g., `001_initial.sql`). The DB Provisioner executes pending migrations against the App's Postgres database in numeric order during discovery. Each migration runs exactly once and is tracked by checksum in `schema_versions`.
+**Definition:** A SQL file in an App's `migrations/` directory, named with a numeric prefix (e.g., `001_initial.sql`). The DB Provisioner executes pending migrations against the App's Postgres database in numeric order during discovery. Each migration runs exactly once; `schema_versions` records which migration files have been applied.
 
 ---
 
