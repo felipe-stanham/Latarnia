@@ -183,7 +183,8 @@ graph TB
 ### 6. UI Manager
 - **Purpose**: On-demand Streamlit application management
 - **Responsibilities**:
-  - Streamlit process spawning
+  - Streamlit process spawning; the launch runs in a worker thread (`asyncio.to_thread` in the launch route) so the event loop stays free, and waits until the App's port answers, at most `STARTUP_TIMEOUT_SECONDS` (`src/latarnia/managers/streamlit_manager.py`). The App is marked running only once the port answers; on timeout or early exit the process is stopped, the port released and the App returns to discovered
+  - The manager lock is held during the launch wait, so other lock-taking callers (including shutdown's `stop_all`) may wait for a pending launch
   - TTL-based idle cleanup (`default_ttl` in `src/latarnia/managers/streamlit_manager.py`; the config keys `process_manager.streamlit_port` and `process_manager.streamlit_ttl_seconds` currently have no effect)
   - Port allocation for Streamlit apps via `port_manager.allocate_port(app_id, 'streamlit')` from the Service App range (`process_manager.port_range`)
   - Modal integration with main dashboard

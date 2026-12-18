@@ -1829,7 +1829,7 @@ async def launch_streamlit_app(app_id: str):
         if app.type != "streamlit":
             raise HTTPException(status_code=400, detail="App is not a Streamlit app")
         
-        result = streamlit_manager.launch_streamlit_app(app_id)
+        result = await asyncio.to_thread(streamlit_manager.launch_streamlit_app, app_id)
         
         if result is None:
             raise HTTPException(status_code=500, detail="Failed to launch Streamlit app")
