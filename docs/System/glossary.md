@@ -20,6 +20,13 @@ This file is the single source of truth for domain vocabulary across this projec
 
 ---
 
+### App User
+
+**Definition:** *(Planned with the App REST API — not built yet.)* A platform user that the platform creates and owns on behalf of an App that consumes other Apps' App REST APIs. It identifies that App as the caller, cannot log in, and is removed together with the App.
+**Not to be confused with:** A person's platform user, which logs in with TOTP and is managed by the superuser.
+
+---
+
 ### Health Check
 
 **Definition:** An HTTP GET probe sent by the platform's Health Monitor to an App's `/health` endpoint, which must return one of `good`, `warning`, or `error`. Service Apps must implement this endpoint; the platform uses the result to determine overall app status and MCP tool availability.
@@ -34,14 +41,13 @@ This file is the single source of truth for domain vocabulary across this projec
 
 ### Migration
 
-**Definition:** A SQL file in an App's `migrations/` directory, named with a numeric prefix (e.g., `001_initial.sql`). The DB Provisioner executes pending migrations against the App's Postgres database in numeric order during discovery. Each migration runs exactly once and is tracked by checksum in `schema_versions`.
+**Definition:** A SQL file in an App's `migrations/` directory, named with a numeric prefix (e.g., `001_initial.sql`). The DB Provisioner executes pending migrations against the App's Postgres database in numeric order during discovery. Each migration runs exactly once; `schema_versions` records which migration files have been applied.
 
 ---
 
 ### Redis Stream
 
 **Definition:** A guaranteed-delivery, ordered message channel between Apps, backed by Redis Streams (`XADD` / `XREADGROUP`). Each stream has exactly one publisher App; multiple Apps may subscribe via their own consumer groups, provisioned by the Stream Manager.
-**Not to be confused with:** Message Bus, which uses Redis pub/sub and provides no delivery guarantee or persistence.
 
 ---
 
@@ -60,7 +66,7 @@ This file is the single source of truth for domain vocabulary across this projec
 
 ### Streamlit App
 
-**Definition:** An App of type `"streamlit"` in its manifest. Started on-demand when a user opens its UI; automatically terminated after a configurable TTL. Always has a UI. Does not support systemd lifecycle or crash recovery.
+**Definition:** An App of type `"streamlit"` in its manifest. Started on-demand when a user opens its UI; automatically terminated after an idle TTL. Always has a UI. Does not support systemd lifecycle or crash recovery.
 **Not to be confused with:** Service App.
 
 ---
@@ -69,13 +75,20 @@ This file is the single source of truth for domain vocabulary across this projec
 
 ### App Manager
 
-**Definition:** The platform component responsible for scanning the `apps/` directory, parsing Manifests, installing Python dependencies, allocating ports, and populating the App Registry on startup and manual refresh.
+**Definition:** The platform component responsible for scanning the `apps/` directory, parsing Manifests, and registering Apps in the App Registry on startup and manual refresh. Dependency installation, `setup_commands`, and port allocation happen later, when an App is prepared and launched.
+
+---
+
+### App REST API
+
+**Definition:** *(Planned, I-0002 — not served yet.)* The machine-facing API of an App, to be published by the platform under `/rest/{app}/` for other Apps and external consumers. Accepts only a Machine Token; the platform authenticates the caller and forwards its identity and per-App role, so the App never authenticates.
+**Not to be confused with:** UI API.
 
 ---
 
 ### DB Provisioner
 
-**Definition:** The platform component that creates a per-App Postgres database and role, enables platform-default extensions (currently `vector`), and executes pending Migrations during App discovery. Tears down the database on initial provisioning failure (clean-slate). Maps to `db_provisioner.py`.
+**Definition:** The platform component that creates a per-App Postgres database and role, enables the platform-default extensions (`DEFAULT_EXTENSIONS` in `db_provisioner.py`), and executes pending Migrations during App discovery. Tears down the database on initial provisioning failure (clean-slate). Maps to `db_provisioner.py`.
 
 ---
 
@@ -86,17 +99,16 @@ This file is the single source of truth for domain vocabulary across this projec
 
 ---
 
+### Machine Token
+
+**Definition:** A revocable credential issued to a platform user, scoped to a set of Apps with a role per App. Authenticates non-browser clients to the MCP Gateway and the platform API (and to App REST APIs once they exist).
+
+---
+
 ### MCP Gateway
 
 **Definition:** The platform's single SSE endpoint at `/mcp` that aggregates MCP tools from all running MCP-enabled Apps into a unified, namespaced Tool Index. External AI clients (e.g., Claude Desktop) connect here — not to individual App MCP servers. Maps to `mcp_gateway.py`.
 **Not to be confused with:** An App's own per-app MCP server, which runs on a separately allocated port and is consumed by the Gateway.
-
----
-
-### Message Bus
-
-**Definition:** The Redis pub/sub channel set (`latarnia:events:*`) used for platform-level status events (app_started, app_stopped, health_check, etc.). Provides no delivery guarantee or message persistence.
-**Not to be confused with:** Redis Stream, which is used for durable, guaranteed-delivery App-to-App messaging.
 
 ---
 
@@ -121,7 +133,7 @@ This file is the single source of truth for domain vocabulary across this projec
 
 ### Stream Manager
 
-**Definition:** The platform component that provisions Redis Streams and consumer groups for Apps during discovery, enforces the one-publisher-per-stream rule, and cleans up streams on App unregistration. Maps to `stream_manager.py`.
+**Definition:** The platform component that provisions Redis Streams and consumer groups for Apps during discovery, enforces the one-publisher-per-stream rule, and on App unregistration destroys the App's consumer groups and releases its publisher ownership (streams themselves are not deleted). Maps to `stream_manager.py`.
 
 ---
 
@@ -135,16 +147,24 @@ This file is the single source of truth for domain vocabulary across this projec
 
 ### Tool Index
 
-**Definition:** The in-memory map maintained by the MCP Gateway, keyed by `"{app_name}.{tool_name}"`, recording each tool's originating App, MCP port, and schema. Rebuilt from running Apps on platform startup; not persisted to disk.
+**Definition:** The in-memory map maintained by the MCP Gateway, keyed by `"{app_name}.{tool_name}"`, recording each tool's originating App, MCP port, and schema. Built from running MCP-enabled Apps as they start; not persisted to disk.
+
+---
+
+### UI API
+
+**Definition:** The `/api/{resource}` endpoints of an App that the dashboard reads to render its resources in the web UI, accessed with a browser session. Not intended for machine consumers.
+**Not to be confused with:** App REST API.
 
 ---
 
 ### UI Manager
 
-**Definition:** The platform component that manages Streamlit App lifecycle: spawning processes on demand, enforcing TTL-based cleanup (default 300 s), and tracking active instances. Maps to `streamlit_manager.py` (or equivalent).
+**Definition:** The platform component that manages Streamlit App lifecycle: spawning processes on demand, enforcing idle-TTL cleanup, and tracking active instances. Maps to `streamlit_manager.py` (or equivalent).
 
 ---
 
 ## Deprecated
 
 ~~MacOSProcessManager~~ — replaced by [Subprocess Launcher](#subprocess-launcher) in P-0005 Scope 2.
+~~Message Bus~~ — retired on 2026-11-25: the platform no longer uses Redis pub/sub (`latarnia:events:*`); App-to-App messaging and the platform activity feed use [Redis Stream](#redis-stream).

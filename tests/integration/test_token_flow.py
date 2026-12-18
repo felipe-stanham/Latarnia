@@ -48,11 +48,11 @@ def ctx(monkeypatch):
     roles = RoleStore(db, users)
     totp = TOTPAuthProvider(db, lambda: b"x" * 32, issuer="Test")
     jwt_auth = JWTAuth(lambda: "test-jwt-secret-0123456789-abcdefghij")
-    tokens = MachineTokenStore(db, jwt_auth)
+    tokens = MachineTokenStore(db, jwt_auth, user_store=users, role_store=roles)
 
     app = FastAPI()
     app.add_middleware(
-        JWTAuthMiddleware, jwt_auth=jwt_auth, token_store=tokens,
+        JWTAuthMiddleware, token_store=tokens,
         session_store=sessions, cookie_name=COOKIE,
     )
     app.include_router(build_auth_router(
@@ -79,8 +79,8 @@ def ctx(monkeypatch):
         users.activate_user(u["id"])
         return u, sessions.create_session(u["id"])
 
-    yield {"client": client, "users": users, "tokens": tokens,
-           "jwt": jwt_auth, "make_user": make_user}
+    yield {"client": client, "users": users, "tokens": tokens, "roles": roles,
+           "jwt": jwt_auth, "make_user": make_user, "db": db}
     pg.drop_database(TEST_DB)
 
 
@@ -118,7 +118,10 @@ def test_token_scope_enforced(ctx):
     # cap-020: a non-super token scoped to app_a -> app_b is 403.
     # (A superuser token carries super=true and is intentionally unscoped.)
     client = ctx["client"]
+    admin, _ = ctx["make_user"]("admin", is_superuser=True)
     bob, bob_token = ctx["make_user"]("bob")
+    # T-0025: a non-superuser token cannot exceed its owner's role on the App.
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-med", granted_by=admin["id"])
     client.cookies.clear()
     raw = client.post("/api/auth/tokens",
                       json={"label": "scoped", "app_scope": {"app_a": "webUI-med"}},
@@ -170,3 +173,183 @@ def test_session_cookie_also_authorizes_gated_endpoint(ctx):
     _bob, bob_token = ctx["make_user"]("bob")
     client.cookies.clear()
     assert client.get("/api/ping", cookies={COOKIE: bob_token}).status_code == 200
+
+
+def test_identical_same_second_mints_both_succeed(ctx, monkeypatch):
+    # T-0022 (t22-006): identical inputs in the same second used to produce the
+    # same JWT, failing UNIQUE(token_hash) with a 500. `jti` makes each distinct.
+    from types import SimpleNamespace
+    import latarnia.auth.jwt_auth as jwt_auth_module
+    monkeypatch.setattr(jwt_auth_module, "time", SimpleNamespace(time=lambda: 1_760_000_000))
+    client = ctx["client"]
+    admin, admin_token = ctx["make_user"]("admin", is_superuser=True)
+    raws = []
+    for _ in range(2):
+        client.cookies.clear()
+        r = client.post("/api/auth/tokens",
+                        json={"label": "twin", "app_scope": {"app_a": "full"}},
+                        cookies={COOKIE: admin_token})
+        assert r.status_code == 200
+        raws.append(r.json()["token"])
+    assert raws[0] != raws[1]
+    assert ctx["jwt"].token_hash(raws[0]) != ctx["jwt"].token_hash(raws[1])
+    client.cookies.clear()
+    listing = client.get("/api/auth/tokens", cookies={COOKIE: admin_token}).json()["tokens"]
+    assert sum(t["label"] == "twin" for t in listing) == 2
+
+
+def _mint(ctx, token, scope, label="x"):
+    ctx["client"].cookies.clear()
+    return ctx["client"].post("/api/auth/tokens",
+                              json={"label": label, "app_scope": scope},
+                              cookies={COOKIE: token})
+
+
+def _listed(ctx, token):
+    ctx["client"].cookies.clear()
+    return ctx["client"].get("/api/auth/tokens", cookies={COOKIE: token}).json()["tokens"]
+
+
+def test_token_cannot_exceed_owner_role_none(ctx):
+    # t25-001: role `none` on app_a -> cannot mint webUI-full for it.
+    bob, bob_token = ctx["make_user"]("bob")
+    r = _mint(ctx, bob_token, {"app_a": "webUI-full"})
+    assert r.status_code == 403
+    assert "app_a" in r.json()["detail"] and "none" in r.json()["detail"]
+    assert _listed(ctx, bob_token) == []
+
+
+def test_token_capped_at_owner_role(ctx):
+    # t25-002: webUI-med on app_a -> med and low allowed, webUI-full rejected.
+    admin, _ = ctx["make_user"]("admin", is_superuser=True)
+    bob, bob_token = ctx["make_user"]("bob")
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-med", granted_by=admin["id"])
+    assert _mint(ctx, bob_token, {"app_a": "webUI-med"}).status_code == 200
+    assert _mint(ctx, bob_token, {"app_a": "webUI-low"}).status_code == 200
+    assert _mint(ctx, bob_token, {"app_a": "webUI-full"}).status_code == 403
+    assert len(_listed(ctx, bob_token)) == 2
+
+
+def test_one_over_cap_entry_rejects_whole_scope(ctx):
+    # t25-003: app_a within cap, app_b over cap -> 403 and no token is created.
+    admin, _ = ctx["make_user"]("admin", is_superuser=True)
+    bob, bob_token = ctx["make_user"]("bob")
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-med", granted_by=admin["id"])
+    r = _mint(ctx, bob_token, {"app_a": "webUI-low", "app_b": "webUI-low"})
+    assert r.status_code == 403
+    assert "app_b" in r.json()["detail"]
+    assert _listed(ctx, bob_token) == []
+
+
+def test_non_superuser_with_full_role_still_cannot_mint_full(ctx):
+    # t25-004: the existing `full` rule is kept even when the role is `full`.
+    admin, _ = ctx["make_user"]("admin", is_superuser=True)
+    bob, bob_token = ctx["make_user"]("bob")
+    ctx["roles"].set_role(bob["id"], "app_a", "full", granted_by=admin["id"])
+    r = _mint(ctx, bob_token, {"app_a": "full"})
+    assert r.status_code == 403
+    assert r.json()["detail"] == "Only a superuser can issue a token with the 'full' role"
+
+
+def test_superuser_token_scope_unchanged(ctx):
+    # t25-005: superusers are not capped.
+    admin, admin_token = ctx["make_user"]("admin", is_superuser=True)
+    r = _mint(ctx, admin_token, {"app_a": "webUI-full", "app_b": "full"})
+    assert r.status_code == 200
+    assert "token" in r.json()
+
+
+def test_non_superuser_unknown_app_and_empty_scope(ctx):
+    # t25-006: unknown app -> 403 (own role is none); empty scope -> 200.
+    bob, bob_token = ctx["make_user"]("bob")
+    assert _mint(ctx, bob_token, {"unknown_app": "webUI-low"}).status_code == 403
+    assert _mint(ctx, bob_token, {}).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# T-0030: a token never grants more than its owner's CURRENT role, on every use
+# ---------------------------------------------------------------------------
+
+def _bob_with_med_token(ctx):
+    """Admin, bob (webUI-med on app_a) and bob's `{"app_a": "webUI-med"}` token."""
+    admin, _ = ctx["make_user"]("admin", is_superuser=True)
+    bob, bob_session = ctx["make_user"]("bob")
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-med", granted_by=admin["id"])
+    r = _mint(ctx, bob_session, {"app_a": "webUI-med"})
+    assert r.status_code == 200
+    return admin, bob, r.json()["token"]
+
+
+def _get(ctx, path, raw):
+    ctx["client"].cookies.clear()
+    return ctx["client"].get(path, headers=_bearer(raw))
+
+
+def test_token_lowered_when_owner_role_lowered(ctx):
+    # t30-001: owner's role on app_a drops to webUI-low -> token is capped to it.
+    admin, bob, raw = _bob_with_med_token(ctx)
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "webUI-med"
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-low", granted_by=admin["id"])
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "webUI-low"
+    assert _get(ctx, "/api/apps/app_a", raw).status_code == 200
+
+
+def test_token_denied_when_owner_role_removed(ctx):
+    # t30-002: owner's role on app_a set to none -> 403 with the same token.
+    admin, bob, raw = _bob_with_med_token(ctx)
+    ctx["roles"].set_role(bob["id"], "app_a", "none", granted_by=admin["id"])
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "none"
+    assert _get(ctx, "/api/apps/app_a", raw).status_code == 403
+
+
+def test_token_restored_but_never_above_its_own_claim(ctx):
+    # t30-003: role restored -> token restored; role raised above the token's
+    # claim -> token stays at its own claim.
+    admin, bob, raw = _bob_with_med_token(ctx)
+    ctx["roles"].set_role(bob["id"], "app_a", "none", granted_by=admin["id"])
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-med", granted_by=admin["id"])
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "webUI-med"
+    ctx["roles"].set_role(bob["id"], "app_a", "webUI-full", granted_by=admin["id"])
+    assert ctx["tokens"].authorize(raw)["apps"]["app_a"] == "webUI-med"
+    assert _get(ctx, "/api/apps/app_a", raw).status_code == 200
+
+
+def test_token_rejected_when_owner_inactive(ctx):
+    # t30-004: owner deactivated directly in the DB (token not revoked) -> 401.
+    admin, bob, raw = _bob_with_med_token(ctx)
+    assert _get(ctx, "/api/ping", raw).status_code == 200
+    ctx["db"].execute("UPDATE users SET is_active = FALSE WHERE id = %s", (bob["id"],))
+    assert _get(ctx, "/api/ping", raw).status_code == 401
+    assert ctx["tokens"].authorize(raw) is None
+
+
+def test_super_claim_dropped_when_owner_no_longer_superuser(ctx):
+    # t30-005: a superuser's token loses `super` once its owner is demoted, and
+    # is then bounded by the owner's role on each App in the token.
+    admin, _ = ctx["make_user"]("admin", is_superuser=True)
+    carol, carol_session = ctx["make_user"]("carol", is_superuser=True)
+    r = _mint(ctx, carol_session, {"app_a": "webUI-low"})
+    assert r.status_code == 200
+    raw = r.json()["token"]
+    assert ctx["jwt"].validate(raw)["super"] is True
+    assert _get(ctx, "/api/apps/app_b", raw).status_code == 200  # super: unscoped
+
+    ctx["db"].execute("UPDATE users SET is_superuser = FALSE WHERE id = %s", (carol["id"],))
+    ctx["roles"].set_role(carol["id"], "app_a", "webUI-med", granted_by=admin["id"])
+    claims = ctx["tokens"].authorize(raw)
+    assert claims["super"] is False
+    assert claims["apps"] == {"app_a": "webUI-low"}
+    assert _get(ctx, "/api/apps/app_b", raw).status_code == 403
+
+
+def test_mcp_gateway_applies_owner_cap_and_revocation(ctx):
+    # t30-006 (integration half): the MCP Gateway reads the capped claims.
+    from latarnia.managers.mcp_gateway import MCPGateway
+    admin, bob, raw = _bob_with_med_token(ctx)
+    gateway = MCPGateway(None, None, jwt_auth=ctx["jwt"], token_store=ctx["tokens"])
+    scope = {"headers": [(b"authorization", f"Bearer {raw}".encode())]}
+    assert MCPGateway._in_scope(gateway._authorize_scope(scope), "app_a") is True
+    ctx["roles"].set_role(bob["id"], "app_a", "none", granted_by=admin["id"])
+    assert MCPGateway._in_scope(gateway._authorize_scope(scope), "app_a") is False
+    ctx["tokens"].revoke_all_for_user(bob["id"])
+    assert gateway._authorize_scope(scope) is None

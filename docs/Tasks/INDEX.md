@@ -21,3 +21,19 @@
 | [T-0017](T-0017.md) | TST serves on its own domain (`home-tst.stanham.com`) at `:443` | [DONE] |
 | [T-0018](T-0018.md) | Remove the decommissioned Hetzner prd host from workflow + docs | [DONE] |
 | [T-0019](T-0019.md) | App tiles show why an App is in warning or error | [DONE] |
+| [T-0020](T-0020.md) | API docs move to the platform's `/docs` namespace, behind login | [DONE] |
+| [T-0021](T-0021.md) | App API responses leak the App's Postgres password | [DONE] |
+| [T-0022](T-0022.md) | Machine Token fixes — superuser 401 on `/api/apps/{id}`, same-second JWT collision | [DONE] |
+| [T-0023](T-0023.md) | Per-App authorization — `/auth/verify` rejects role `none`; UI API proxy checks access and forwards identity | [DONE] |
+| [T-0024](T-0024.md) | App names follow a safe pattern | [DONE] |
+| [T-0025](T-0025.md) | A Machine Token cannot carry more than its owner's role | [DONE] |
+| [T-0026](T-0026.md) | Streamlit config keys — remove `streamlit_port`, wire `streamlit_ttl_seconds` | [ ] |
+| [T-0027](T-0027.md) | Health monitor probes every running Service App | [ ] |
+| [T-0028](T-0028.md) | MCP Tool Index includes running Apps after a platform restart | [ ] |
+| [T-0029](T-0029.md) | Remove dead MCP version-bump hook and Redis pub/sub leftovers | [ ] |
+| [T-0030](T-0030.md) | A Machine Token never grants more than its owner's current role | [DONE] |
+| [T-0031](T-0031.md) | Login limits failed attempts and records who logs in | [DONE] |
+| [T-0032](T-0032.md) | Every platform API route checks the caller's role | [DONE] |
+| [T-0033](T-0033.md) | The dashboard never renders App text as HTML; inactive user has no session; UI API proxy stays inside `/api/` | [DONE] |
+| [T-0034](T-0034.md) | The minimal MCP example works with the current `mcp` library | [DONE] |
+| [T-0035](T-0035.md) | Login attempts are recorded whatever the log level | [DONE] |

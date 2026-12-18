@@ -7,6 +7,7 @@
       <span id="hh-user-chip" class="me-2"></span>
       <button id="hh-api-tokens-btn" class="btn btn-outline-dark btn-sm" style="display:none">🔑 API Tokens</button>
       <button id="hh-users-roles-btn" class="btn btn-outline-dark btn-sm" style="display:none">👥 Users &amp; Roles</button>
+      <a id="hh-api-docs-btn" href="/docs" target="_blank" class="btn btn-outline-dark btn-sm">📘 API docs</a>
       <button id="hh-refresh-all" class="btn btn-outline-primary btn-sm">🔄 Refresh</button>
       {% if is_superuser %}
       <button onclick="viewLatarniaLogs()" class="btn btn-outline-secondary btn-sm">📋 Latarnia Logs</button>
@@ -226,6 +227,44 @@
 
 {% block extra_scripts %}
 <script>
+  // <html-helper>
+  // T-0033: nothing an App or a user wrote becomes HTML or script.
+  //
+  // All markup is written as an html`...` template. It escapes every
+  // interpolated value with esc(), except a value that is itself an html
+  // result (or raw() markup): that one is inserted as it is. An array is
+  // rendered item by item under the same rule and joined without a separator.
+  // The result is an object whose string form is the markup, so it can be
+  // assigned to innerHTML. Never put an interpolation in an on* attribute:
+  // pass the value in a data-* attribute and read it with `this.dataset`.
+  //
+  // raw(s) marks trusted markup and is permitted only for the HTML that
+  // ui_renderer.py renders (list and detail). The static test in
+  // tests/unit/test_dashboard_escaping.py fails on any other use of raw(), on
+  // markup that is not an html template, and on innerHTML,
+  // insertAdjacentHTML or outerHTML receiving anything else.
+  // Usernames are also validated server-side (USERNAME_RE).
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, c => (
+      {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]
+    ));
+  }
+
+  // `instanceof raw` is what marks markup: JSON from an App cannot build one.
+  function raw(s) {
+    return Object.freeze(Object.assign(Object.create(raw.prototype), {
+      markup: String(s),
+      toString() { return this.markup; },
+    }));
+  }
+
+  function html(strings, ...values) {
+    const part = (v) => (v instanceof raw ? v.markup
+      : Array.isArray(v) ? v.map(part).join("") : esc(v));
+    return raw(strings.reduce((out, s, i) => out + part(values[i - 1]) + s));
+  }
+  // </html-helper>
+
   async function fetchJson(url) {
     const resp = await fetch(url);
     if (resp.status === 401) {
@@ -315,22 +354,22 @@
   }
 
   function statusBadge(status) {
-    if (!status) return "<span class='badge bg-secondary'>⚪ Unknown</span>";
+    if (!status) return html`<span class="badge bg-secondary">⚪ Unknown</span>`;
     const lower = String(status).toLowerCase();
     // P-0005 Scope 3: overall_status enum {green, yellow, red, grey}
     if (lower === "green" || lower === "running" || lower === "ready" || lower === "good") {
-      return "<span class='badge bg-success'>✅ Running</span>";
+      return html`<span class="badge bg-success">✅ Running</span>`;
     }
     if (lower === "yellow" || lower === "warning") {
-      return "<span class='badge bg-warning text-dark'>🟡 Warning</span>";
+      return html`<span class="badge bg-warning text-dark">🟡 Warning</span>`;
     }
     if (lower === "red" || lower === "error") {
-      return "<span class='badge bg-danger'>❌ Error</span>";
+      return html`<span class="badge bg-danger">❌ Error</span>`;
     }
     if (lower === "grey" || lower === "stopped") {
-      return "<span class='badge bg-secondary'>⏸ Stopped</span>";
+      return html`<span class="badge bg-secondary">⏸ Stopped</span>`;
     }
-    return "<span class='badge bg-secondary'>⚪ Unknown</span>";
+    return html`<span class="badge bg-secondary">⚪ Unknown</span>`;
   }
 
   // Prefer the combined systemd+/health value (P-0005 cap-005) when the
@@ -340,33 +379,37 @@
     return app.overall_status || app.status;
   }
 
+  // Returns "" when the App has no capability badge (falsy), else an html result.
   function buildCapabilityBadges(app) {
     const badges = [];
     const mcp = app.mcp_info;
     if (mcp && mcp.enabled) {
       const toolCount = (mcp.registered_tools || []).length;
       const color = mcp.healthy ? 'info' : 'secondary';
-      badges.push(`<span class="badge bg-${color}" title="MCP Tools">MCP: ${toolCount} tools</span>`);
+      badges.push(html`<span class="badge bg-${color}" title="MCP Tools">MCP: ${toolCount} tools</span>`);
     }
     const db = app.database_info;
     if (db && db.provisioned) {
       const migCount = (db.applied_migrations || []).length;
-      badges.push(`<span class="badge bg-success" title="Database provisioned">DB (${migCount} migrations)</span>`);
+      badges.push(html`<span class="badge bg-success" title="Database provisioned">DB (${migCount} migrations)</span>`);
     }
     const streams = app.stream_info;
     if (streams) {
       const pubCount = (streams.publish_streams || []).length;
       const subCount = (streams.subscribe_streams || []).length;
       if (pubCount > 0 || subCount > 0) {
-        badges.push(`<span class="badge bg-warning text-dark" title="Redis Streams">Streams: ${pubCount} pub / ${subCount} sub</span>`);
+        badges.push(html`<span class="badge bg-warning text-dark" title="Redis Streams">Streams: ${pubCount} pub / ${subCount} sub</span>`);
       }
     }
-    return badges.join(' ');
+    if (badges.length === 0) return '';
+    // One space between badges.
+    return html`${badges.flatMap((badge, i) => (i ? [' ', badge] : [badge]))}`;
   }
 
   // T-0019: list every known reason for a warning/error status under the
   // badge. `overall_status_detail` is the backend's combined reason (the
   // /health message, or a platform reason like "systemd unit failed").
+  // Returns "" when there is no reason (falsy), else an html result.
   function buildStatusReasons(app) {
     const reasons = [];
     const add = (r) => { if (r && !reasons.includes(r)) reasons.push(r); };
@@ -390,8 +433,8 @@
 
     // Colour follows the badge; DB/deps alerts on a non-warning tile stay red.
     const cls = isWarning ? "text-warning-emphasis" : "text-danger";
-    const items = reasons.map(r => `<li>${esc(r)}</li>`).join('');
-    return `<ul class="small ${cls} mb-2 ps-3">${items}</ul>`;
+    const items = reasons.map(r => html`<li>${r}</li>`);
+    return html`<ul class="small ${cls} mb-2 ps-3">${items}</ul>`;
   }
 
   function renderApps(apps) {
@@ -426,7 +469,7 @@
 
       const statusHtml = statusBadge(appDisplayStatus(app));
 
-      col.innerHTML = `
+      col.innerHTML = html`
         <div class="card h-100 hh-card">
           <div class="card-body d-flex flex-column">
             <h5 class="card-title d-flex justify-content-between align-items-center">
@@ -438,9 +481,9 @@
             ${buildStatusReasons(app)}
             <p class="mb-2"><small class="text-muted">Version: ${app.version}</small></p>
             <div class="mt-auto d-flex gap-2 flex-wrap">
-              <button class="btn btn-sm btn-primary" onclick="launchStreamlitApp('${app.app_id}', '${app.name}')">🚀 Launch</button>
-              <button class="btn btn-sm btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>
-              <button class="btn btn-sm btn-outline-primary" onclick="viewAppDetails('${app.app_id}')">Details</button>
+              ${canManageApp(app.name) ? html`<button class="btn btn-sm btn-primary" data-app-id="${app.app_id}" data-app-name="${app.name}" onclick="launchStreamlitApp(this.dataset.appId, this.dataset.appName)">🚀 Launch</button>
+              <button class="btn btn-sm btn-outline-secondary" data-app-id="${app.app_id}" data-app-name="${app.name}" onclick="viewAppLogs(this.dataset.appId, this.dataset.appName)">View Logs</button>` : ''}
+              <button class="btn btn-sm btn-outline-primary" data-app-id="${app.app_id}" onclick="viewAppDetails(this.dataset.appId)">Details</button>
             </div>
           </div>
         </div>`;
@@ -461,7 +504,7 @@
 
       const statusReasons = buildStatusReasons(app);
 
-      col.innerHTML = `
+      col.innerHTML = html`
         <div class="card h-100 hh-card">
           <div class="card-body d-flex flex-column">
             <h5 class="card-title d-flex justify-content-between align-items-center">
@@ -471,18 +514,37 @@
             <p class="card-text small text-muted mb-2">${app.description || "No description"}</p>
             <p class="mb-1">Status: ${statusHtml}</p>
             ${statusReasons}
-            ${capBadges ? `<div class="hh-cap-badges mb-2">${capBadges}</div>` : ''}
+            ${capBadges ? html`<div class="hh-cap-badges mb-2">${capBadges}</div>` : ''}
             <p class="mb-2"><small class="text-muted">Version: ${app.version}</small></p>
             <div class="mt-auto d-flex gap-2 flex-wrap">
-              ${hasWebUI ? `<a class="btn btn-sm btn-primary" href="/apps/${app.name}/" target="_blank">Web UI</a>` : ''}
-              ${hasLegacyUI ? `<button class="btn btn-sm btn-primary" onclick="viewServiceUI('${app.app_id}', '${app.name}')">View UI</button>` : ''}
-              <button class="btn btn-sm btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>
-              <button class="btn btn-sm btn-outline-primary" onclick="viewAppDetails('${app.app_id}')">Details</button>
+              ${hasWebUI ? html`<a class="btn btn-sm btn-primary" href="/apps/${app.name}/" target="_blank">Web UI</a>` : ''}
+              ${hasLegacyUI ? html`<button class="btn btn-sm btn-primary" data-app-id="${app.app_id}" data-app-name="${app.name}" onclick="viewServiceUI(this.dataset.appId, this.dataset.appName)">View UI</button>` : ''}
+              ${app.runtime_info?.assigned_port ? html`<span class="hh-api-docs" data-app="${app.name}" style="display:contents"></span>` : ''}
+              ${canManageApp(app.name) ? html`<button class="btn btn-sm btn-outline-secondary" data-app-id="${app.app_id}" data-app-name="${app.name}" onclick="viewAppLogs(this.dataset.appId, this.dataset.appName)">View Logs</button>` : ''}
+              <button class="btn btn-sm btn-outline-primary" data-app-id="${app.app_id}" onclick="viewAppDetails(this.dataset.appId)">Details</button>
             </div>
           </div>
         </div>`;
       serviceGrid.appendChild(col);
     }
+    loadApiDocsButtons(serviceGrid);
+  }
+
+  // T-0020: "UI API" / "REST API" buttons on running Service App tiles, shown
+  // only for the docs halves the App actually has. A failed lookup just leaves
+  // the tile without docs buttons.
+  async function loadApiDocsButtons(grid) {
+    await Promise.all([...grid.querySelectorAll(".hh-api-docs")].map(async (slot) => {
+      const name = encodeURIComponent(slot.dataset.app);
+      try {
+        const resp = await fetch(`/api/docs/apps/${name}`);
+        if (!resp.ok) return;
+        const d = await resp.json();
+        slot.innerHTML = html`${d.ui ? html`<a class="btn btn-sm btn-outline-dark" href="/docs/apps/${name}/ui" target="_blank">UI API</a>` : ""}${d.rest ? html`<a class="btn btn-sm btn-outline-dark" href="/docs/apps/${name}/rest" target="_blank">REST API</a>` : ""}`;
+      } catch (err) {
+        console.debug("API docs lookup failed for", slot.dataset.app, err);
+      }
+    }));
   }
 
   function renderRecentActivity(activities) {
@@ -493,10 +555,7 @@
       return;
     }
     
-    let html = '<ul class="list-unstyled mb-0">';
-    activities.forEach(activity => { html += activityItemHtml(activity); });
-    html += '</ul>';
-    container.innerHTML = html;
+    container.innerHTML = html`<ul class="list-unstyled mb-0">${activities.map(activity => activityItemHtml(activity))}</ul>`;
   }
 
   async function refreshDashboard() {
@@ -540,12 +599,12 @@
     modal.show();
     
     try {
-      const app = await fetchJson(`/api/apps/${appId}`);
+      const app = await fetchJson(`/api/apps/${encodeURIComponent(appId)}`);
       
       // Fetch process info for running time
       let processInfo = null;
       try {
-        const processResponse = await fetchJson(`/api/apps/${appId}/process/info`);
+        const processResponse = await fetchJson(`/api/apps/${encodeURIComponent(appId)}/process/info`);
         processInfo = processResponse.data;
       } catch (err) {
         console.log('No process info available:', err);
@@ -556,7 +615,7 @@
       const serviceStatus = app.runtime_info?.service_status || 'Unknown';
       const uptime = processInfo?.uptime || 'N/A';
       
-      content.innerHTML = `
+      content.innerHTML = html`
         <div class="row g-3">
           <div class="col-12">
             <h4 class="text-break">${app.name} ${statusBadgeHtml}</h4>
@@ -610,7 +669,7 @@
             </div>
           </div>
 
-          ${app.mcp_info && app.mcp_info.enabled ? `
+          ${app.mcp_info && app.mcp_info.enabled ? html`
           <div class="col-md-6">
             <div class="card">
               <div class="card-header fw-semibold">MCP Server</div>
@@ -625,7 +684,7 @@
             </div>
           </div>` : ''}
 
-          ${app.database_info ? `
+          ${app.database_info ? html`
           <div class="col-md-6">
             <div class="card">
               <div class="card-header fw-semibold">Database</div>
@@ -640,7 +699,7 @@
             </div>
           </div>` : ''}
 
-          ${app.stream_info && ((app.stream_info.publish_streams || []).length > 0 || (app.stream_info.subscribe_streams || []).length > 0) ? `
+          ${app.stream_info && ((app.stream_info.publish_streams || []).length > 0 || (app.stream_info.subscribe_streams || []).length > 0) ? html`
           <div class="col-md-6">
             <div class="card">
               <div class="card-header fw-semibold">Redis Streams</div>
@@ -655,29 +714,29 @@
           </div>` : ''}
 
           <div class="col-12 d-flex justify-content-between align-items-center flex-wrap gap-2">
-            <button class="btn btn-outline-danger" onclick="deleteApp('${app.app_id}', '${app.name}')">Delete App</button>
-            <div class="d-flex gap-2 flex-wrap justify-content-end">
-              <button class="btn btn-outline-secondary" onclick="viewAppLogs('${app.app_id}', '${app.name}')">View Logs</button>
-              ${app.type === 'streamlit' ? `
-                <button class="btn btn-primary" onclick="launchStreamlitApp('${app.app_id}', '${app.name}')">🚀 Launch Streamlit</button>
+            ${isSuper ? html`<button class="btn btn-outline-danger" data-app-id="${app.app_id}" data-app-name="${app.name}" onclick="deleteApp(this.dataset.appId, this.dataset.appName)">Delete App</button>` : ''}
+            <div class="d-flex gap-2 flex-wrap justify-content-end ms-auto">
+              ${canManageApp(app.name) ? html`<button class="btn btn-outline-secondary" data-app-id="${app.app_id}" data-app-name="${app.name}" onclick="viewAppLogs(this.dataset.appId, this.dataset.appName)">View Logs</button>` : ''}
+              ${app.type === 'streamlit' && canManageApp(app.name) ? html`
+                <button class="btn btn-primary" data-app-id="${app.app_id}" data-app-name="${app.name}" onclick="launchStreamlitApp(this.dataset.appId, this.dataset.appName)">🚀 Launch Streamlit</button>
               ` : ''}
-              ${app.manifest?.config?.has_web_ui ? `
+              ${app.manifest?.config?.has_web_ui ? html`
                 <a class="btn btn-primary" href="/apps/${app.name}/" target="_blank">Web UI</a>
               ` : ''}
-              ${app.type === 'service' && app.manifest?.config?.has_UI ? `
-                <button class="btn btn-outline-primary" onclick="viewServiceUI('${app.app_id}', '${app.name}')">View UI</button>
+              ${app.type === 'service' && app.manifest?.config?.has_UI ? html`
+                <button class="btn btn-outline-primary" data-app-id="${app.app_id}" data-app-name="${app.name}" onclick="viewServiceUI(this.dataset.appId, this.dataset.appName)">View UI</button>
               ` : ''}
-              ${app.type === 'service' ? `
-                <button class="btn btn-outline-success" onclick="startApp('${app.app_id}')">Start</button>
-                <button class="btn btn-outline-warning" onclick="stopApp('${app.app_id}')">Stop</button>
-                <button class="btn btn-outline-info" onclick="restartApp('${app.app_id}')">Restart</button>
+              ${app.type === 'service' && canManageApp(app.name) ? html`
+                <button class="btn btn-outline-success" data-app-id="${app.app_id}" onclick="startApp(this.dataset.appId)">Start</button>
+                <button class="btn btn-outline-warning" data-app-id="${app.app_id}" onclick="stopApp(this.dataset.appId)">Stop</button>
+                <button class="btn btn-outline-info" data-app-id="${app.app_id}" onclick="restartApp(this.dataset.appId)">Restart</button>
               ` : ''}
             </div>
           </div>
         </div>
       `;
     } catch (err) {
-      content.innerHTML = `<div class="alert alert-danger">Failed to load app details: ${err.message}</div>`;
+      content.innerHTML = html`<div class="alert alert-danger">Failed to load app details: ${err.message}</div>`;
     }
   }
 
@@ -687,7 +746,7 @@
     );
     if (!confirmed) return;
     try {
-      const response = await fetch(`/api/apps/${appId}?delete_folder=true`, { method: 'DELETE' });
+      const response = await fetch(`/api/apps/${encodeURIComponent(appId)}?delete_folder=true`, { method: 'DELETE' });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || 'Delete failed');
       bootstrap.Modal.getInstance(document.getElementById('appDetailsModal'))?.hide();
@@ -719,18 +778,18 @@
     logContent.innerHTML = '<code>Loading logs...</code>';
     
     try {
-      const response = await fetchJson(`/api/apps/${currentLogAppId}/logs?lines=100`);
+      const response = await fetchJson(`/api/apps/${encodeURIComponent(currentLogAppId)}/logs?lines=100`);
       const logs = response.data?.logs || [];
       
       if (logs.length === 0) {
         const message = response.data?.message || 'No logs available';
-        logContent.innerHTML = `<code class="text-muted">${message}</code>`;
+        logContent.innerHTML = html`<code class="text-muted">${message}</code>`;
       } else {
-        logContent.innerHTML = `<code>${logs.join('\n')}</code>`;
+        logContent.innerHTML = html`<code>${logs.join('\n')}</code>`;
         document.getElementById('logLineCount').textContent = logs.length;
       }
     } catch (err) {
-      logContent.innerHTML = `<code class="text-danger">Failed to load logs: ${err.message}</code>`;
+      logContent.innerHTML = html`<code class="text-danger">Failed to load logs: ${err.message}</code>`;
     }
   }
   
@@ -751,13 +810,13 @@
       
       if (logs.length === 0) {
         const message = response.data?.message || 'No logs available';
-        logContent.innerHTML = `<code class="text-muted">${message}</code>`;
+        logContent.innerHTML = html`<code class="text-muted">${message}</code>`;
       } else {
-        logContent.innerHTML = `<code>${logs.join('\n')}</code>`;
+        logContent.innerHTML = html`<code>${logs.join('\n')}</code>`;
         document.getElementById('logLineCount').textContent = logs.length;
       }
     } catch (err) {
-      logContent.innerHTML = `<code class="text-danger">Failed to load logs: ${err.message}</code>`;
+      logContent.innerHTML = html`<code class="text-danger">Failed to load logs: ${err.message}</code>`;
     }
   }
   
@@ -780,7 +839,7 @@
   // Service control functions
   async function startApp(appId) {
     try {
-      const response = await fetch(`/api/apps/${appId}/process/start`, { method: 'POST' });
+      const response = await fetch(`/api/apps/${encodeURIComponent(appId)}/process/start`, { method: 'POST' });
       const result = await response.json();
       
       if (response.ok) {
@@ -803,7 +862,7 @@
   
   async function stopApp(appId) {
     try {
-      const response = await fetch(`/api/apps/${appId}/process/stop`, { method: 'POST' });
+      const response = await fetch(`/api/apps/${encodeURIComponent(appId)}/process/stop`, { method: 'POST' });
       const result = await response.json();
       
       if (response.ok) {
@@ -826,7 +885,7 @@
   
   async function restartApp(appId) {
     try {
-      const response = await fetch(`/api/apps/${appId}/process/restart`, { method: 'POST' });
+      const response = await fetch(`/api/apps/${encodeURIComponent(appId)}/process/restart`, { method: 'POST' });
       const result = await response.json();
       
       if (response.ok) {
@@ -868,7 +927,7 @@
     
     try {
       // Launch Streamlit app
-      const response = await fetch(`/api/apps/${appId}/streamlit/launch`, { method: 'POST' });
+      const response = await fetch(`/api/apps/${encodeURIComponent(appId)}/streamlit/launch`, { method: 'POST' });
       
       if (!response.ok) {
         throw new Error(`Failed to launch: ${response.statusText}`);
@@ -893,11 +952,11 @@
         clearInterval(streamlitTouchInterval);
       }
       streamlitTouchInterval = setInterval(() => {
-        fetch(`/api/apps/${appId}/streamlit/touch`, { method: 'POST' });
+        fetch(`/api/apps/${encodeURIComponent(appId)}/streamlit/touch`, { method: 'POST' });
       }, 60000);
       
     } catch (err) {
-      loadingEl.innerHTML = `<div class="alert alert-danger m-3">Failed to launch Streamlit app: ${err.message}</div>`;
+      loadingEl.innerHTML = html`<div class="alert alert-danger m-3">Failed to launch Streamlit app: ${err.message}</div>`;
     }
   }
   
@@ -932,7 +991,7 @@
     
     try {
       // Discover UI resources
-      const response = await fetchJson(`/api/apps/${appId}/ui/resources`);
+      const response = await fetchJson(`/api/apps/${encodeURIComponent(appId)}/ui/resources`);
       
       if (!response.has_ui || response.resources.length === 0) {
         contentEl.innerHTML = '<div class="alert alert-info">This service does not expose any UI resources.</div>';
@@ -941,27 +1000,23 @@
       
       currentServiceUIResources = response.resources;
       
-      // Create resource tabs
-      let tabsHtml = '<ul class="nav nav-tabs" role="tablist">';
-      response.resources.forEach((resource, index) => {
-        const active = index === 0 ? 'active' : '';
-        tabsHtml += `
+      // Create resource tabs. The ids use the position, never the name: a
+      // name is the App's text and would end up in a selector (data-bs-target).
+      navEl.innerHTML = html`<ul class="nav nav-tabs" role="tablist">${response.resources.map((resource, index) => html`
           <li class="nav-item" role="presentation">
-            <button class="nav-link ${active}" id="tab-${resource}" data-bs-toggle="tab" 
-                    data-bs-target="#content-${resource}" type="button" role="tab"
-                    onclick="loadServiceUIResource('${appId}', '${resource}', 1)">
+            <button class="nav-link ${index === 0 ? 'active' : ''}" id="tab-${index}" data-bs-toggle="tab"
+                    data-bs-target="#content-${index}" type="button" role="tab"
+                    data-app-id="${appId}" data-resource="${resource}"
+                    onclick="loadServiceUIResource(this.dataset.appId, this.dataset.resource, 1)">
               ${resource.charAt(0).toUpperCase() + resource.slice(1)}
             </button>
-          </li>`;
-      });
-      tabsHtml += '</ul>';
-      navEl.innerHTML = tabsHtml;
+          </li>`)}</ul>`;
       
       // Load first resource
       await loadServiceUIResource(appId, response.resources[0], 1);
       
     } catch (err) {
-      contentEl.innerHTML = `<div class="alert alert-danger">Failed to load UI: ${err.message}</div>`;
+      contentEl.innerHTML = html`<div class="alert alert-danger">Failed to load UI: ${err.message}</div>`;
     }
   }
   
@@ -970,7 +1025,7 @@
     contentEl.innerHTML = '<div class="text-center"><div class="spinner-border" role="status"><span class="visually-hidden">Loading...</span></div></div>';
     
     try {
-      const response = await fetchJson(`/api/apps/${appId}/ui/${resource}`);
+      const response = await fetchJson(`/api/apps/${encodeURIComponent(appId)}/ui/${encodeURIComponent(resource)}`);
       
       // Store full data for pagination
       currentServiceUIData[resource] = response;
@@ -981,8 +1036,9 @@
       const startIndex = (page - 1) * PAGE_SIZE;
       const endIndex = Math.min(startIndex + PAGE_SIZE, totalCount);
       
-      // Paginate the HTML content (if it's a table)
-      let paginatedHtml = response.html;
+      // Paginate the HTML content (if it's a table). response.html is rendered
+      // and escaped by ui_renderer.py: the one use of raw() besides the detail.
+      let paginatedHtml = raw(response.html);
       if (totalCount > PAGE_SIZE && response.html.includes('<table')) {
         // Extract table rows and paginate
         const parser = new DOMParser();
@@ -999,57 +1055,59 @@
             tbody.innerHTML = '';
             paginatedRows.forEach(row => tbody.appendChild(row));
             
-            paginatedHtml = table.outerHTML;
+            paginatedHtml = raw(table.outerHTML);
           }
         }
       }
       
-      // Build pagination controls
+      // Build pagination controls. The values go in data-* attributes, not in
+      // the handler: the handler reads them back from `this.dataset`.
+      const pageLink = (target, label) => html`<a class="page-link" href="#" data-app-id="${appId}" data-resource="${resource}" data-page="${target}" onclick="event.preventDefault(); loadServiceUIResource(this.dataset.appId, this.dataset.resource, Number(this.dataset.page))">${label}</a>`;
       let paginationHtml = '';
       if (totalPages > 1) {
-        paginationHtml = '<nav aria-label="Page navigation"><ul class="pagination pagination-sm justify-content-center mt-3">';
-        
+        const items = [];
+
         // Previous button
-        paginationHtml += `
+        items.push(html`
           <li class="page-item ${page === 1 ? 'disabled' : ''}">
-            <a class="page-link" href="#" onclick="event.preventDefault(); loadServiceUIResource('${appId}', '${resource}', ${page - 1})">Previous</a>
-          </li>`;
-        
+            ${pageLink(page - 1, 'Previous')}
+          </li>`);
+
         // Page numbers (show max 5 pages)
         const startPage = Math.max(1, page - 2);
         const endPage = Math.min(totalPages, page + 2);
-        
+
         if (startPage > 1) {
-          paginationHtml += `<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault(); loadServiceUIResource('${appId}', '${resource}', 1)">1</a></li>`;
+          items.push(html`<li class="page-item">${pageLink(1, 1)}</li>`);
           if (startPage > 2) {
-            paginationHtml += '<li class="page-item disabled"><span class="page-link">...</span></li>';
+            items.push(html`<li class="page-item disabled"><span class="page-link">...</span></li>`);
           }
         }
-        
+
         for (let i = startPage; i <= endPage; i++) {
-          paginationHtml += `
+          items.push(html`
             <li class="page-item ${i === page ? 'active' : ''}">
-              <a class="page-link" href="#" onclick="event.preventDefault(); loadServiceUIResource('${appId}', '${resource}', ${i})">${i}</a>
-            </li>`;
+              ${pageLink(i, i)}
+            </li>`);
         }
-        
+
         if (endPage < totalPages) {
           if (endPage < totalPages - 1) {
-            paginationHtml += '<li class="page-item disabled"><span class="page-link">...</span></li>';
+            items.push(html`<li class="page-item disabled"><span class="page-link">...</span></li>`);
           }
-          paginationHtml += `<li class="page-item"><a class="page-link" href="#" onclick="event.preventDefault(); loadServiceUIResource('${appId}', '${resource}', ${totalPages})">${totalPages}</a></li>`;
+          items.push(html`<li class="page-item">${pageLink(totalPages, totalPages)}</li>`);
         }
-        
+
         // Next button
-        paginationHtml += `
+        items.push(html`
           <li class="page-item ${page === totalPages ? 'disabled' : ''}">
-            <a class="page-link" href="#" onclick="event.preventDefault(); loadServiceUIResource('${appId}', '${resource}', ${page + 1})">Next</a>
-          </li>`;
-        
-        paginationHtml += '</ul></nav>';
+            ${pageLink(page + 1, 'Next')}
+          </li>`);
+
+        paginationHtml = html`<nav aria-label="Page navigation"><ul class="pagination pagination-sm justify-content-center mt-3">${items}</ul></nav>`;
       }
       
-      contentEl.innerHTML = `
+      contentEl.innerHTML = html`
         <div id="serviceUIDetail" style="display:none" class="mb-3">
           <button class="btn btn-sm btn-outline-secondary mb-2" onclick="closeServiceUIDetail()">← Back to list</button>
           <div id="serviceUIDetailContent"></div>
@@ -1058,9 +1116,9 @@
           <div class="mb-2 d-flex justify-content-between align-items-center flex-wrap">
             <div>
               <strong>${totalCount}</strong> ${resource} found
-              ${totalPages > 1 ? `<span class="text-muted ms-2">(Page ${page} of ${totalPages}, showing ${startIndex + 1}-${endIndex})</span>` : ''}
+              ${totalPages > 1 ? html`<span class="text-muted ms-2">(Page ${page} of ${totalPages}, showing ${startIndex + 1}-${endIndex})</span>` : ''}
             </div>
-            <button class="btn btn-sm btn-outline-primary" onclick="loadServiceUIResource('${appId}', '${resource}', ${page})">🔄 Refresh</button>
+            <button class="btn btn-sm btn-outline-primary" data-app-id="${appId}" data-resource="${resource}" data-page="${page}" onclick="loadServiceUIResource(this.dataset.appId, this.dataset.resource, Number(this.dataset.page))">🔄 Refresh</button>
           </div>
           ${paginatedHtml}
           ${paginationHtml}
@@ -1075,7 +1133,7 @@
         });
       });
     } catch (err) {
-      contentEl.innerHTML = `<div class="alert alert-danger">Failed to load ${resource}: ${err.message}</div>`;
+      contentEl.innerHTML = html`<div class="alert alert-danger">Failed to load ${resource}: ${err.message}</div>`;
     }
   }
 
@@ -1089,10 +1147,10 @@
     detailContent.innerHTML = '<div class="text-center"><div class="spinner-border spinner-border-sm" role="status"></div> Loading...</div>';
 
     try {
-      const data = await fetchJson(`/api/apps/${appId}/ui/${resource}/${itemId}`);
-      detailContent.innerHTML = data.html;
+      const data = await fetchJson(`/api/apps/${encodeURIComponent(appId)}/ui/${encodeURIComponent(resource)}/${encodeURIComponent(itemId)}`);
+      detailContent.innerHTML = html`${raw(data.html)}`;   // rendered and escaped by ui_renderer.py
     } catch (err) {
-      detailContent.innerHTML = `<div class="alert alert-danger">Failed to load detail: ${err.message}</div>`;
+      detailContent.innerHTML = html`<div class="alert alert-danger">Failed to load detail: ${err.message}</div>`;
     }
   }
 
@@ -1105,7 +1163,7 @@
     const timestamp = activity.timestamp || '';
     const message = activity.message || 'No message';
     const sender = activity.sender || 'unknown';
-    return `<li class="mb-2 pb-2 border-bottom">
+    return html`<li class="mb-2 pb-2 border-bottom">
       <div class="d-flex justify-content-between align-items-start">
         <div class="flex-grow-1">
           <small class="text-muted">${timestamp}</small>
@@ -1123,7 +1181,7 @@
       container.innerHTML = '<ul class="list-unstyled mb-0"></ul>';
       ul = container.querySelector('ul');
     }
-    ul.insertAdjacentHTML('afterbegin', activityItemHtml(activity));
+    ul.insertAdjacentHTML('afterbegin', html`${activityItemHtml(activity)}`);
     // Keep at most 20 items
     const items = ul.querySelectorAll('li');
     if (items.length > 20) items[items.length - 1].remove();
@@ -1147,14 +1205,6 @@
   let isSuper = false;
   let currentUsername = "";
 
-  // HTML-escape for any value rendered via innerHTML. Usernames are also
-  // validated server-side (USERNAME_RE); this is defense in depth.
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, c => (
-      {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]
-    ));
-  }
-
   async function loadAuthContext() {
     try {
       const data = await fetchJson("/api/auth/roles");
@@ -1162,7 +1212,7 @@
       isSuper = !!data.is_superuser;
       currentUsername = data.username || "";
       const chip = document.getElementById("hh-user-chip");
-      chip.innerHTML = `<span class="badge bg-secondary">${esc(currentUsername)}${isSuper ? " ★ superuser" : ""}</span>`;
+      chip.innerHTML = html`<span class="badge bg-secondary">${currentUsername}${isSuper ? " ★ superuser" : ""}</span>`;
       document.getElementById("hh-signout-btn").style.display = "inline-block";
       document.getElementById("hh-api-tokens-btn").style.display = "inline-block";
       document.getElementById("hh-users-roles-btn").style.display = isSuper ? "inline-block" : "none";
@@ -1176,11 +1226,17 @@
     }
   }
 
+  // T-0032: View Logs, Start, Stop, Restart and Launch need role `full` on the
+  // App (or Superuser), as the API enforces; Delete App is Superuser-only.
+  function canManageApp(appName) {
+    return isSuper || roleMap[appName] === "full";
+  }
+
   function roleBadgeHtml(appName) {
-    if (isSuper) return `<span class="badge bg-dark">full</span>`;
+    if (isSuper) return html`<span class="badge bg-dark">full</span>`;
     const r = roleMap[appName];
     if (!r || r === "none") return "";
-    return `<span class="badge bg-info text-dark">${r}</span>`;
+    return html`<span class="badge bg-info text-dark">${r}</span>`;
   }
 
   // Sign out
@@ -1206,47 +1262,48 @@
       ]);
       const users = usersResp.users || [];
       const appNames = (appsResp.apps || []).map(a => a.name).sort();
-      container.innerHTML = users.map(u => renderUserBlock(u, appNames)).join("");
+      container.innerHTML = html`${users.map(u => renderUserBlock(u, appNames))}`;
     } catch (err) {
-      container.innerHTML = `<div class="alert alert-danger small">Failed to load: ${err.message}</div>`;
+      container.innerHTML = html`<div class="alert alert-danger small">Failed to load: ${err.message}</div>`;
     }
   }
 
   function renderUserBlock(u, appNames) {
-    const tag = u.is_superuser ? '<span class="badge bg-dark">superuser</span>'
-      : (u.is_active ? '<span class="badge bg-success">active</span>'
-                     : '<span class="badge bg-secondary">inactive</span>');
+    const tag = u.is_superuser ? html`<span class="badge bg-dark">superuser</span>`
+      : (u.is_active ? html`<span class="badge bg-success">active</span>`
+                     : html`<span class="badge bg-secondary">inactive</span>`);
     const isSelf = (u.username === currentUsername);
-    const safeName = esc(u.username);
     // Build action buttons — non-superuser users only (can't manage superusers).
-    let actionBtns = "";
+    const actionBtns = [];
     if (!u.is_superuser && !isSelf) {
       if (u.is_active) {
-        actionBtns += `<button class="btn btn-sm btn-outline-warning ms-1" onclick="deactivateUser('${u.id}','${safeName}')">Deactivate</button>`;
+        actionBtns.push(html`<button class="btn btn-sm btn-outline-warning ms-1" data-user-id="${u.id}" data-username="${u.username}" onclick="deactivateUser(this.dataset.userId, this.dataset.username)">Deactivate</button>`);
       } else {
-        actionBtns += `<button class="btn btn-sm btn-outline-success ms-1" onclick="activateUser('${u.id}','${safeName}')">Activate</button>`;
+        actionBtns.push(html`<button class="btn btn-sm btn-outline-success ms-1" data-user-id="${u.id}" data-username="${u.username}" onclick="activateUser(this.dataset.userId, this.dataset.username)">Activate</button>`);
       }
-      actionBtns += `<button class="btn btn-sm btn-outline-secondary ms-1" onclick="reissueSetupToken('${u.id}','${safeName}')">Re-issue setup</button>`;
-      actionBtns += `<button class="btn btn-sm btn-outline-danger ms-1" onclick="deleteUser('${u.id}','${safeName}')">Delete</button>`;
+      actionBtns.push(html`<button class="btn btn-sm btn-outline-secondary ms-1" data-user-id="${u.id}" data-username="${u.username}" onclick="reissueSetupToken(this.dataset.userId, this.dataset.username)">Re-issue setup</button>`);
+      actionBtns.push(html`<button class="btn btn-sm btn-outline-danger ms-1" data-user-id="${u.id}" data-username="${u.username}" onclick="deleteUser(this.dataset.userId, this.dataset.username)">Delete</button>`);
     }
     let body;
     if (u.is_superuser) {
-      body = '<p class="text-muted small mb-0">Superuser has full access to all apps.</p>';
+      body = html`<p class="text-muted small mb-0">Superuser has full access to all apps.</p>`;
     } else if (appNames.length === 0) {
-      body = '<p class="text-muted small mb-0">No apps registered.</p>';
+      body = html`<p class="text-muted small mb-0">No apps registered.</p>`;
     } else {
       const rows = appNames.map(name => {
         const cur = u.roles[name] || "none";
-        const opts = ROLE_OPTIONS.map(r => `<option value="${r}" ${r === cur ? "selected" : ""}>${r}</option>`).join("");
-        return `<tr><td>${name}</td><td>
-          <select class="form-select form-select-sm" onchange="assignRole('${u.id}','${name}',this.value,this)">${opts}</select>
+        const opts = ROLE_OPTIONS.map(r => (r === cur
+          ? html`<option value="${r}" selected>${r}</option>`
+          : html`<option value="${r}">${r}</option>`));
+        return html`<tr><td>${name}</td><td>
+          <select class="form-select form-select-sm" data-user-id="${u.id}" data-app="${name}" onchange="assignRole(this.dataset.userId, this.dataset.app, this.value, this)">${opts}</select>
         </td></tr>`;
-      }).join("");
-      body = `<table class="table table-sm mb-0"><thead><tr><th>App</th><th style="width:200px">Role ★ full = superuser only</th></tr></thead><tbody>${rows}</tbody></table>`;
+      });
+      body = html`<table class="table table-sm mb-0"><thead><tr><th>App</th><th style="width:200px">Role ★ full = superuser only</th></tr></thead><tbody>${rows}</tbody></table>`;
     }
-    return `<div class="card mb-3"><div class="card-body">
+    return html`<div class="card mb-3"><div class="card-body">
       <div class="d-flex justify-content-between align-items-center mb-2">
-        <span class="fw-semibold">${safeName} ${tag}</span>
+        <span class="fw-semibold">${u.username} ${tag}</span>
         <span>${actionBtns}</span>
       </div>${body}</div></div>`;
   }
@@ -1273,7 +1330,7 @@
   async function deactivateUser(userId, username) {
     if (!confirm(`Deactivate user "${username}"? Their sessions and API tokens will be revoked.`)) return;
     try {
-      const resp = await fetch(`/api/auth/users/${userId}/deactivate`, { method: "POST" });
+      const resp = await fetch(`/api/auth/users/${encodeURIComponent(userId)}/deactivate`, { method: "POST" });
       if (!resp.ok) {
         const detail = (await resp.json().catch(() => ({}))).detail || resp.status;
         alert(`Failed: ${detail}`);
@@ -1288,7 +1345,7 @@
   async function activateUser(userId, username) {
     if (!confirm(`Re-activate user "${username}"? Their existing authenticator will still work.`)) return;
     try {
-      const resp = await fetch(`/api/auth/users/${userId}/activate`, { method: "POST" });
+      const resp = await fetch(`/api/auth/users/${encodeURIComponent(userId)}/activate`, { method: "POST" });
       if (!resp.ok) {
         const detail = (await resp.json().catch(() => ({}))).detail || resp.status;
         alert(`Failed: ${detail}`);
@@ -1303,7 +1360,7 @@
   async function reissueSetupToken(userId, username) {
     if (!confirm(`Re-issue setup link for "${username}"?\n\nThis will:\n• Deactivate the user\n• Delete their authenticator\n• Revoke all their API tokens\n\nThey will need to re-enroll with a new authenticator app.`)) return;
     try {
-      const resp = await fetch(`/api/auth/users/${userId}/setup-token`, { method: "POST" });
+      const resp = await fetch(`/api/auth/users/${encodeURIComponent(userId)}/setup-token`, { method: "POST" });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         alert(`Failed: ${data.detail || resp.status}`);
@@ -1311,9 +1368,7 @@
       }
       const result = document.getElementById("hh-add-user-result");
       result.className = "alert alert-info small";
-      result.innerHTML = `New setup link for <strong>${esc(username)}</strong> (expires in 24h — copy now):<br>` +
-        `<code>${esc(data.setup_url)}</code> ` +
-        `<button class="btn btn-xs btn-outline-secondary btn-sm" onclick="navigator.clipboard.writeText(${JSON.stringify(data.setup_url)})">Copy</button>`;
+      result.innerHTML = html`New setup link for <strong>${username}</strong> (expires in 24h — copy now):<br><code>${data.setup_url}</code> <button class="btn btn-xs btn-outline-secondary btn-sm" data-url="${data.setup_url}" onclick="navigator.clipboard.writeText(this.dataset.url)">Copy</button>`;
       result.style.display = "block";
       await loadUsersRoles();
     } catch (err) {
@@ -1324,7 +1379,7 @@
   async function deleteUser(userId, username) {
     if (!confirm(`Permanently delete user "${username}"?\n\nThis cannot be undone. All their roles, sessions, and API tokens will be removed.`)) return;
     try {
-      const resp = await fetch(`/api/auth/users/${userId}`, { method: "DELETE" });
+      const resp = await fetch(`/api/auth/users/${encodeURIComponent(userId)}`, { method: "DELETE" });
       if (!resp.ok) {
         const detail = (await resp.json().catch(() => ({}))).detail || resp.status;
         alert(`Failed: ${detail}`);
@@ -1352,7 +1407,7 @@
         result.textContent = `Failed: ${data.detail || resp.status}`;
       } else {
         result.className = "alert alert-info small";
-        result.innerHTML = `Send this one-time setup link to <strong>${esc(username)}</strong> (expires in 24h):<br><code>${esc(data.setup_url)}</code>`;
+        result.innerHTML = html`Send this one-time setup link to <strong>${username}</strong> (expires in 24h):<br><code>${data.setup_url}</code>`;
         await loadUsersRoles();
       }
       result.style.display = "block";
@@ -1378,16 +1433,20 @@
       const data = await fetchJson("/api/auth/tokens");
       const tokens = data.tokens || [];
       if (!tokens.length) { el.innerHTML = '<p class="text-muted small mb-0">No tokens yet.</p>'; return; }
-      el.innerHTML = '<table class="table table-sm"><thead><tr><th>Label</th><th>Apps</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>' +
-        tokens.map(t => {
-          const apps = Object.entries(t.app_scope || {}).map(([a, r]) => `${esc(a)} (${esc(r)})`).join("<br>") || "<span class='text-muted'>none</span>";
-          const exp = t.expires_at ? esc(t.expires_at.slice(0, 10)) : "Never";
-          const revoked = !!t.revoked_at;
-          const status = revoked ? '<span class="badge bg-secondary">revoked</span>' : '<span class="badge bg-success">active</span>';
-          const action = revoked ? "" : `<button class="btn btn-sm btn-outline-danger" onclick="revokeToken('${t.id}')">Revoke</button>`;
-          return `<tr><td>${esc(t.label)}</td><td class="small">${apps}</td><td>${exp}</td><td>${status}</td><td>${action}</td></tr>`;
-        }).join("") + '</tbody></table>';
-    } catch (err) { el.innerHTML = `<div class="alert alert-danger small">${esc(err.message)}</div>`; }
+      const rows = tokens.map(t => {
+        const scope = Object.entries(t.app_scope || {});
+        // One app per line.
+        const apps = scope.length
+          ? scope.flatMap(([a, r], i) => [i ? html`<br>` : "", html`${a} (${r})`])
+          : html`<span class="text-muted">none</span>`;
+        const exp = t.expires_at ? t.expires_at.slice(0, 10) : "Never";
+        const revoked = !!t.revoked_at;
+        const status = revoked ? html`<span class="badge bg-secondary">revoked</span>` : html`<span class="badge bg-success">active</span>`;
+        const action = revoked ? "" : html`<button class="btn btn-sm btn-outline-danger" data-token-id="${t.id}" onclick="revokeToken(this.dataset.tokenId)">Revoke</button>`;
+        return html`<tr><td>${t.label}</td><td class="small">${apps}</td><td>${exp}</td><td>${status}</td><td>${action}</td></tr>`;
+      });
+      el.innerHTML = html`<table class="table table-sm"><thead><tr><th>Label</th><th>Apps</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+    } catch (err) { el.innerHTML = html`<div class="alert alert-danger small">${err.message}</div>`; }
   }
 
   async function loadTokenScopeForm() {
@@ -1396,12 +1455,12 @@
       const data = await fetchJson("/api/apps");
       const apps = (data.apps || []).map(a => a.name).sort();
       if (!apps.length) { el.innerHTML = '<div class="text-muted small">No apps available.</div>'; return; }
-      el.innerHTML = apps.map(name => {
-        const opts = ROLE_OPTIONS.map(r => `<option value="${r}">${r}</option>`).join("");
-        return `<div class="d-flex align-items-center gap-2 mb-1"><span class="small" style="width:160px">${esc(name)}</span>
-          <select class="form-select form-select-sm" data-app="${esc(name)}" style="width:160px">${opts}</select></div>`;
-      }).join("");
-    } catch (err) { el.innerHTML = `<div class="text-danger small">${esc(err.message)}</div>`; }
+      el.innerHTML = html`${apps.map(name => {
+        const opts = ROLE_OPTIONS.map(r => html`<option value="${r}">${r}</option>`);
+        return html`<div class="d-flex align-items-center gap-2 mb-1"><span class="small" style="width:160px">${name}</span>
+          <select class="form-select form-select-sm" data-app="${name}" style="width:160px">${opts}</select></div>`;
+      })}`;
+    } catch (err) { el.innerHTML = html`<div class="text-danger small">${err.message}</div>`; }
   }
 
   document.getElementById("hh-token-generate").addEventListener("click", async () => {
@@ -1426,7 +1485,7 @@
         result.textContent = `Failed: ${data.detail || resp.status}`;
       } else {
         result.className = "alert alert-warning small";
-        result.innerHTML = `⚠ Copy this token now — it won't be shown again:<br><code style="word-break:break-all">${esc(data.token)}</code>`;
+        result.innerHTML = html`⚠ Copy this token now — it won't be shown again:<br><code style="word-break:break-all">${data.token}</code>`;
         document.getElementById("hh-token-label").value = "";
         await loadTokens();
       }
@@ -1437,7 +1496,7 @@
   async function revokeToken(id) {
     if (!confirm("Revoke this token? Clients using it will be denied.")) return;
     try {
-      const resp = await fetch(`/api/auth/tokens/${id}`, { method: "DELETE" });
+      const resp = await fetch(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: "DELETE" });
       if (!resp.ok) { const d = await resp.json().catch(() => ({})); alert(`Failed: ${d.detail || resp.status}`); return; }
       await loadTokens();
     } catch (err) { alert(`Failed: ${err.message}`); }

@@ -22,6 +22,11 @@ from ..core.config import ConfigManager
 from .port_manager import PortManager
 
 
+# A Manifest `name` is an identifier: the platform interpolates it into the Caddyfile
+# (path and `X-Latarnia-App` header), Postgres names, log lines and docs pages.
+APP_NAME_PATTERN = r"^[a-z][a-z0-9_-]{0,49}$"
+
+
 class AppType(str, Enum):
     """Application types supported by Latarnia"""
     SERVICE = "service"
@@ -62,8 +67,8 @@ class AppConfig(BaseModel):
     requires_secrets: List[str] = Field(default_factory=list)
     # T-0004: path prefixes served without forward_auth. Validated at parse
     # time — invalid entries are dropped with a WARNING so a typo never
-    # fails the app. Reserved paths (/health, /docs, /openapi.json) are also
-    # rejected. The `/b/` prefix is the platform convention for public bundles.
+    # fails the app. Reserved paths (/health, /openapi.json) are also
+    # rejected — /openapi.json is read by the platform for API docs (T-0020). The `/b/` prefix is the platform convention for public bundles.
     public_routes: List[str] = Field(default_factory=list)
 
     @field_validator("requires_secrets")
@@ -81,7 +86,7 @@ class AppConfig(BaseModel):
     def _validate_public_routes(cls, v: List[str]) -> List[str]:
         import logging as _logging
         _log = _logging.getLogger("latarnia.app_manager")
-        _RESERVED = {"/health", "/docs", "/openapi.json"}
+        _RESERVED = {"/health", "/openapi.json"}
         result: List[str] = []
         for entry in v:
             if not entry:
@@ -113,7 +118,7 @@ class ManifestDependency(BaseModel):
 
 class AppManifest(BaseModel):
     """Application manifest schema (latarnia.json)"""
-    name: str = Field(..., min_length=1, max_length=50)
+    name: str = Field(..., min_length=1, max_length=50, pattern=APP_NAME_PATTERN)
     type: AppType
     description: str = Field(..., min_length=1, max_length=200)
     version: str = Field(..., pattern=r'^\d+\.\d+\.\d+$')
@@ -165,12 +170,16 @@ class DatabaseInfo:
     provisioned: bool = False
     database_name: Optional[str] = None
     role_name: Optional[str] = None
-    connection_url: Optional[str] = None
+    # Carries the App role's password. In-memory only: the launchers read it
+    # to inject DATABASE_URL; never serialized or repr'd (T-0021).
+    connection_url: Optional[str] = field(default=None, repr=False)
     applied_migrations: List[str] = field(default_factory=list)
     last_migration_at: Optional[datetime] = None
 
     def to_dict(self) -> dict:
         data = asdict(self)
+        # Every App API response is built from this dict (T-0021).
+        data.pop('connection_url', None)
         if self.last_migration_at:
             data['last_migration_at'] = self.last_migration_at.isoformat()
         return data

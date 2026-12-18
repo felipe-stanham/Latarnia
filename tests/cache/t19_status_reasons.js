@@ -19,10 +19,10 @@ function extract(name) {
   }
   throw new Error('unbalanced braces for ' + name);
 }
-const code = ['appDisplayStatus', 'esc', 'buildStatusReasons'].map(extract).join('\n');
+const code = ['appDisplayStatus', 'esc', 'raw', 'html', 'buildStatusReasons'].map(extract).join('\n');
 const ctx = vm.createContext({});
 vm.runInContext(code, ctx);
-const build = (app) => ctx.buildStatusReasons(app);
+const build = (app) => String(ctx.buildStatusReasons(app));   // an html result: take its string form
 const lis = (html) => [...html.matchAll(/<li>(.*?)<\/li>/g)].map(m => m[1]);
 
 const assert = require('assert');

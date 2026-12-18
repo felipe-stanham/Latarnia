@@ -12,13 +12,13 @@ This specification defines the requirements for apps that integrate with the Lat
 - **Requirements**: Must implement required API endpoints, handle SIGTERM cleanly, and write logs to stdout/stderr (Latarnia routes them to journald on Linux).
 - **Startup Command**: `python app.py --port {assigned_port} [--mcp-port {mcp_port}]`
 - **Crash recovery**: systemd respawns failed processes per the unit's `Restart=` policy (default `on-failure`, configurable via `config.restart_policy`).
-- **Log location**: `journalctl --user -u latarnia-{env}-{app}.service` on Linux. The dashboard's logs panel queries this automatically.
+- **Log location**: `journalctl _SYSTEMD_USER_UNIT=latarnia-{env}-{app}.service` on Linux (system journal, no `--user`). The dashboard's logs panel queries this automatically.
 
 ### Streamlit Apps
 - **Lifecycle**: Started on-demand when user opens UI, single instance only
-- **Port Assignment**: Fixed port assigned by the main app
-- **TTL**: Automatically killed after configured timeout
-- **Startup Command**: `streamlit run app.py --server.port {configured_port}`
+- **Port Assignment**: Allocated by the main app through `port_manager.allocate_port` from the Service App range (`process_manager.port_range`); released when the app stops
+- **TTL**: Automatically killed after an idle timeout, the hard-coded `default_ttl` in `src/latarnia/managers/streamlit_manager.py`. The config keys `process_manager.streamlit_port` and `process_manager.streamlit_ttl_seconds` currently have no effect
+- **Startup Command**: `python3 -m streamlit run {main_file} --server.port {allocated_port} --server.headless true --browser.gatherUsageStats false --server.fileWatcherType none` (see `src/latarnia/managers/streamlit_manager.py`)
 
 ## Common Requirements
 
@@ -33,7 +33,7 @@ Each app must include a `latarnia.json` file in its root directory:
 
 ```json
 {
-  "name": "Camera Detection",
+  "name": "camera_detection",
   "version": "1.0.0",
   "description": "Detects motion in camera feeds and publishes events",
   "type": "service",
@@ -66,7 +66,7 @@ Each app must include a `latarnia.json` file in its root directory:
 #### Manifest Field Definitions
 
 ##### Required Fields
-- **name**: Display name for the app
+- **name**: App identifier, used for the `/apps/{name}/` route, MCP tool namespace and `requires` matching. It is **not** the registry key: the App Registry key is the `app_id`, derived from the App's folder name (lowercased, `_` and spaces mapped to `-`; see `AppManager._generate_app_id`). Lowercase letters, digits, `_`, `-`; starts with a letter; max 50 characters. Source of truth: `APP_NAME_PATTERN` in `src/latarnia/managers/app_manager.py`. An App whose name does not match is not registered and an ERROR `Invalid manifest in <path>` is logged. Use `description` for human-readable text.
 - **version**: Semantic version (x.y.z)
 - **description**: Brief description of app functionality
 - **type**: `"service"` or `"streamlit"`
@@ -82,14 +82,13 @@ Each app must include a `latarnia.json` file in its root directory:
 - **config.logs_dir**: *Deprecated as of P-0005 Scope 4.* The field still parses for backward compat but is ignored — no `--logs-dir` CLI argument is passed. Apps should log to stdout/stderr; the platform routes that to journald (Linux) or to a subprocess log file (Darwin dev).
 - **config.data_dir**: Boolean, if app receives the data_dir argument (default: false)
 - **config.auto_start**: Boolean, start on main app startup (default: false)
-- **config.restart_policy**: `"always"`, `"on-failure"`, `"never"` (default: `"on-failure"` since P-0005 Scope 1). `"never"` maps to systemd's `Restart=no` in the generated unit.
+- **config.restart_policy**: `"always"`, `"on-failure"`, `"never"` (default: `"on-failure"` since P-0005 Scope 1). `"never"` maps to systemd's `Restart=no` in the generated unit. Source of truth: the `restart_policy` pattern of `AppConfig` in `src/latarnia/managers/app_manager.py`.
 - **config.redis_streams_publish**: Array of stream names this app publishes to (default: []). Each stream can have at most one publisher.
 - **config.redis_streams_subscribe**: Array of stream names this app subscribes to (default: []). Consumer groups are created per subscribing app.
 - **config.requires_secrets**: Array of environment-variable names the app needs at runtime (default: []). The platform injects matching values from `/opt/latarnia/{env}/secrets.env` into the app's process environment at launch (P-0006). The platform refuses to start the app if any declared name is missing from the master file. See the "Secrets" section below for the operator-side contract.
-- **config.public_routes**: Array of path-prefix strings (default: []). Each prefix is served by Caddy without `forward_auth` — fully anonymous, identity headers stripped. The app receives the path with `/apps/{name}` removed (e.g. `/apps/x/b/foo` → `/b/foo`). Validation rules: each entry must start with `/`; entries that are exactly `/`, are empty, or overlap reserved paths (`/health`, `/docs`, `/openapi.json`) are silently dropped with a WARNING log — the app still starts and the Caddyfile is unaffected for those entries. Changes take effect on the next app discovery or platform restart. `/b/` is the platform convention for public bundles (see Path Conventions above).
+- **config.public_routes**: Array of path-prefix strings (default: []). Each prefix is served by Caddy without `forward_auth` — fully anonymous, identity headers stripped. The app receives the path with `/apps/{name}` removed (e.g. `/apps/x/b/foo` → `/b/foo`). Validation rules: each entry must start with `/`; entries that are exactly `/`, are empty, or are exactly a reserved path (`/health`, `/openapi.json`; source of truth: `_RESERVED` in `src/latarnia/managers/app_manager.py`) are dropped with a WARNING log — the app still starts and the Caddyfile is unaffected for those entries. Only exact matches are checked: a prefix such as `/h` or `/health/` is accepted and would make the health endpoint public, so do not declare one. Changes take effect on a platform restart, or on the next app discovery if the Manifest `version` changed. `/b/` is the platform convention for public bundles (see Path Conventions above).
 - **install.setup_commands**: Shell commands to run during installation
-- **events.publishes**: Array of event types this app publishes (see Redis Events section)
-- **events.subscribes**: Array of event types this app subscribes to (see Redis Events section)
+- **events.publishes** / **events.subscribes**: documentation-only; the platform does not read them (see the Redis Integration section). Use `config.redis_streams_publish` / `config.redis_streams_subscribe` for platform-managed messaging.
 - **requires**: Array of dependency objects. Each declares a required app and minimum version. If any dependency is unmet at discovery time, the app will not be registered.
 
 ##### Dependency Declaration (requires)
@@ -111,12 +110,26 @@ The platform and Caddy unconditionally own certain path prefixes on every app. A
 
 | Path prefix | Owner | Behavior |
 |---|---|---|
-| `/health` | Platform | Required health probe. Apps must implement this endpoint exactly as specified below. |
-| `/docs` | Caddy (P-0008 cap-005) | Swagger UI. Caddy bypasses `forward_auth` for this path — it is **always public, no auth required**. Any app route registered here is publicly reachable without a session. |
-| `/openapi.json` | Caddy (P-0008 cap-005) | OpenAPI schema. Same public bypass as `/docs`. |
+| `/health` | Platform | Required health probe. Apps must implement this endpoint exactly as specified below. **Known limitation:** the health monitor currently probes only Service Apps whose manifest sets `config.has_UI: true`. |
+| `/openapi.json` | Platform (T-0020) | The App's OpenAPI schema. **Internal contract:** the platform reads it straight from the App's port to render the App's API docs. Caddy never publishes it — `/apps/{name}/openapi.json` is an ordinary protected App route. |
 | `/b/` | Platform convention | Public bundle hosting prefix. Routes under `/b/` are served without `forward_auth` when `public_routes` includes this prefix in the manifest. Reserved so all apps using the public-bundle pattern use a consistent, well-known namespace. Do not use `/b/` for authenticated routes. |
 
-**Why this matters for `/docs`:** Caddy's `forward_auth` bypass is a blanket rule matched by path prefix — it does not check what the app actually serves at that path. An app that registers its own business logic at `/docs` will expose that logic to anyone on the network without authentication.
+`/docs` is **not** reserved (since T-0020): an App may use it for its own routes, which are served behind login like any other App route — unless the App explicitly lists `/docs` in `public_routes`, which makes it anonymous. Apps should disable FastAPI's own Swagger (`FastAPI(docs_url=None, redoc_url=None)`) — the platform renders it instead (see API Docs below).
+
+### API Docs (T-0020)
+
+An App's API docs are platform pages, never part of the App's own URL space. The platform fetches the App's `/openapi.json`, splits it by path prefix, and renders each half with Swagger UI:
+
+| Docs | Page | Schema | Documents | Visible to |
+|------|------|--------|-----------|------------|
+| Latarnia | `/docs` | `/openapi.json` | the platform API | any logged-in user |
+| UI API | `/docs/apps/{name}/ui` | `/api/docs/apps/{name}/ui` | App routes under `/api/` (server `/apps/{name}`) | role other than `none` on the App |
+| App REST API (**planned, not yet available**) | `/docs/apps/{name}/rest` | `/api/docs/apps/{name}/rest` | App routes under `/rest/` (server `/rest/{name}`) | role other than `none` on the App, by session or Machine Token |
+
+- The public `/rest/{name}/` path is not served yet (pitch I-0002 is still open), so the App REST API page documents an intended contract and its "Try it out" does not reach the App.
+- Only paths under `/api/` and `/rest/` are documented; other routes (`/health`, `/ui`, pages, `public_routes`) are not.
+- The dashboard shows an "API docs" button (→ `/docs`) and, on each running Service App tile, "UI API" / "REST API" buttons for the halves that have at least one route.
+- A half with no routes returns 404; a stopped App returns 503 ("App not running").
 
 **`/b/` and `public_routes` (T-0004):** Apps declare public prefixes via `public_routes` (array of path strings, default `[]`) in `manifest.config`. The Caddyfile generator emits a `handle` block for each prefix — no `forward_auth`, identity headers stripped — before the protected `handle_path /apps/{name}/*` block. See Optional Fields below for the full spec including validation rules.
 
@@ -147,6 +160,8 @@ The platform and Caddy unconditionally own certain path prefixes on every app. A
 - **message**: Short status description (max 100 characters)
 - **extra_info**: Optional object with key-value pairs for dashboard display
 
+**Known limitation:** the health monitor (`src/latarnia/managers/health_monitor.py`) currently probes `/health` only for Service Apps whose manifest sets `config.has_UI: true`. Other Service Apps are not probed: no automatic restart and no MCP liveness probe. A follow-up task will fix this.
+
 #### UI Endpoint (Optional)
 **Path**: `GET /ui`
 
@@ -159,6 +174,8 @@ The platform and Caddy unconditionally own certain path prefixes on every app. A
 - Returns array of available resource names
 - Each resource must have corresponding REST API endpoint
 - Resource names should be plural nouns
+- Do not use a resource name or item id that is empty, `.` or `..`, or contains `/`. The platform never calls your App outside `/api/{resource}[/{id}]`: it answers 404 for `.` and `..`, but the router reads an encoded `/` in a resource name as the separator before an item id, and an empty item id as the list, so such names reach the wrong endpoint of your App
+- Everything your App returns (keys, values, ids, names) is escaped, so HTML in a value is displayed, not rendered; only image fields become an image (see Data Field Conventions)
 
 ### REST API Endpoints (Optional)
 
@@ -226,21 +243,11 @@ If app exposes `/ui`, it must implement corresponding REST endpoints:
   "date_created": 1704067200
   ```
 
-- **mermaid_**: Mermaid diagram markdown
-  - Example: 
-```json
-"mermaid_graph": 
-"xychart
-    title \"energy consumption\"
-    x-axis [jan, feb, mar, apr]
-    y-axis \"KWh\" 1000 --> 5000
-    line [900, 1200, 1900, 4800]"
-```
-  
 #### Other Field Types
-- **Arrays/Lists**: Rendered as tables
-- **Objects**: Rendered as nested forms
-- **Strings/Numbers**: Rendered as text fields
+- **Image fields** (`img_*`, `*_image`, `image`) with an `http…` or `data:` value: shown as an image thumbnail; any other value is shown as text
+- **Arrays/Lists**: an "N items" badge in tables; in the detail view a list of objects is a sub-table and a list of other values is comma-separated text
+- **Objects**: an "N fields" badge
+- **Strings/Numbers**: shown as text (long values truncated)
 
 ### Error Response Format
 
@@ -265,24 +272,27 @@ All endpoints must return standard HTTP status codes with JSON error responses:
 ## Authentication Headers (P-0008)
 
 After P-0008, Caddy is the single ingress and authenticates every request
-before proxying it to your app. On authenticated requests the platform injects
+before proxying it to your app, except on the `public_routes` you declare. On authenticated requests the platform injects
 the following headers so your app knows *who* is calling and at *what access
 level* — your app never implements authentication itself.
 
-All three are set together by `/auth/verify` on an authenticated request; an
-unauthenticated request is intercepted by Caddy and never reaches your app.
+All three are set together by the platform on every authenticated request that
+reaches your app: through Caddy (web UI) and on UI API calls the dashboard
+proxies to your app. An unauthenticated request is intercepted by Caddy and
+never reaches your app; a caller whose role is `none` is rejected by the
+platform (403) before your app sees the request.
 
 | Header | Always present? | Values | Meaning |
 |--------|-----------------|--------|---------|
 | `X-Latarnia-User` | yes (on authenticated requests) | user id (UUID) | The signed-in user. |
-| `X-Latarnia-App-Role` | yes (on authenticated requests) | `none` \| `webUI-low` \| `webUI-med` \| `webUI-full` \| `full` | The caller's role **for your app**. |
+| `X-Latarnia-App-Role` | yes (on authenticated requests) | `none` \| `webUI-low` \| `webUI-med` \| `webUI-full` \| `full` | The caller's role **for your app** (source of truth: `ROLE_VALUES` in `src/latarnia/auth/roles.py`). |
 | `X-Latarnia-Is-Super` | yes (on authenticated requests) | `true` \| `false` | Whether the user is the platform superuser (treated as `full`). |
 
 **Role semantics** (your app decides what each level means):
 
-- `none` — no access; the platform won't normally route the user here (the dashboard tile is hidden). Treat as deny.
+- `none` — no access; the platform rejects the request (403) before it reaches your app, so you should not normally see this value. Treat as deny if you do.
 - `webUI-low` / `webUI-med` / `webUI-full` — increasing webUI capability. A common pattern: `low` = read-only, `med`+ = create/update, `full` = administrative actions.
-- `full` — full webUI access **plus** REST API access. Superusers always receive `full`.
+- `full` — full webUI access **plus** control of the App through the platform's REST API (start, stop, restart, logs). Every role except `none` may read the App's status. Superusers always receive `full`. The platform enforces this on every `/api/*` route (see [architecture.md](architecture.md), "API route access").
 
 **Trust model**
 
@@ -290,6 +300,10 @@ unauthenticated request is intercepted by Caddy and never reaches your app.
   ports are not externally reachable (the firewall blocks them — see the ufw
   rules). Trust `X-Latarnia-*` **only** when your app is reached through the
   platform, never when its port is directly exposed.
+- The platform re-sets all three headers on each request, so a client cannot
+  forge or strip them. `X-Latarnia-App` is an internal Caddy → verify header
+  and is removed before your app; an app should never see it, and anything
+  claiming to be it did not come from the platform.
 - Apps must not implement their own login. They receive the user's role and may
   use it to adjust responses (hide actions, gate writes, etc.).
 
@@ -301,7 +315,9 @@ unauthenticated request is intercepted by Caddy and never reaches your app.
 ## Redis Integration
 
 ### Overview
-Latarnia uses Redis as a message bus for inter-app communication and event publishing. Apps can publish events and subscribe to events from other apps.
+Latarnia provisions Redis for **App-to-App messaging over Redis Streams** (see "Redis Streams" below): that is the supported mechanism, and the only one the platform sets up, tracks and shows in the dashboard activity feed.
+
+The pub/sub patterns in the rest of this section (`latarnia:events:{event_type}` channels) are plain Redis between Apps that agree on a channel and message format. The platform does **not** subscribe to those channels, does not publish lifecycle events (App started/stopped) to Redis, and does not read the `events` manifest block described below. New Apps should use Streams.
 
 ### Connection
 Apps receive Redis connection via `--redis-url` parameter when `redis_required: true` in manifest.
@@ -378,12 +394,12 @@ for message in pubsub.listen():
 
 ### Event Declaration in Manifest
 
-Apps should declare the events they publish and subscribe to in their `latarnia.json` manifest. This provides self-documentation, enables validation, and helps with debugging.
+Apps may document the pub/sub events they use in an `events` block of `latarnia.json`. The platform ignores it (no validation or discovery); it is self-documentation only.
 
 **Example**:
 ```json
 {
-  "name": "Camera Detection",
+  "name": "camera_detection",
   "events": {
     "publishes": [
       {
@@ -447,7 +463,7 @@ For **subscribes**:
   - ❌ `camera-recording-started`
 
 #### Event Declaration
-- **Always declare events in manifest**: This enables discovery and validation
+- **Optionally document events in the manifest**: The platform ignores the `events` block (no discovery or validation); it is self-documentation only
 - **Keep schemas simple**: Only include essential data fields
 - **Document optional fields**: Mark optional fields in schema description
 - **Version your events**: If schema changes, consider using `motion.detected.v2`
@@ -487,7 +503,7 @@ For **subscribes**:
 ## Data and Logs Directories
 
 ### Overview
-Latarnia provides dedicated directories for each app to store persistent data and logs. These directories are managed by the main system and backed up automatically.
+Latarnia provides dedicated directories for each app to store persistent data and logs. The platform creates and manages the data directory; it does not back it up automatically.
 
 ### Data Directory (`--data-dir`)
 **Purpose**: Store persistent application data that needs to survive app restarts
@@ -529,10 +545,10 @@ with open(config_file, 'r') as f:
 
 As of **P-0005 Scope 4**, apps no longer receive a `--logs-dir` argument. Apps log to **stdout/stderr** and the platform routes the streams:
 
-- **Linux** (per-app systemd user units): stdout/stderr → journald. Query with `journalctl --user -u latarnia-{env}-{app}.service`.
+- **Linux** (per-app systemd user units): stdout/stderr → journald. Query with `journalctl _SYSTEMD_USER_UNIT=latarnia-{env}-{app}.service` (system journal, no `--user`).
 - **macOS dev** (subprocess fallback): stdout/stderr → file at `/opt/latarnia/{env}/logs/{app_id}.log` (managed by `SubprocessLauncher`; the app does nothing).
 
-The dashboard's log panel queries `/api/apps/{app_id}/logs`, which dispatches to the right source automatically — apps don't need to know which OS they're on.
+The dashboard's log panel (shown only to callers with role `full` on the App) queries `/api/apps/{app_id}/logs`, which dispatches to the right source automatically — apps don't need to know which OS they're on.
 
 **Python Example**:
 ```python
@@ -571,7 +587,7 @@ If enabled in the manifest config, the following are also passed:
 - `redis-url`: Redis connection string (when `redis_required: true`)
 - `mcp-port`: MCP server port (when `mcp_server: true`)
 - `data-dir`: Data directory path (when `data_dir: true`)
-- `db-url`: Database connection URL (when `database: true`)
+- `db-url`: the literal `env:DATABASE_URL` (when `database: true`); read the connection URL from the `DATABASE_URL` environment variable
 
 > **Removed**: `--logs-dir` (deprecated in P-0005 Scope 4). Log to stdout/stderr.
 
@@ -580,32 +596,38 @@ If enabled in the manifest config, the following are also passed:
 python main.py --port 8101 --redis-url redis://localhost:6379 --data-dir /opt/latarnia/{env}/data/{app_id}
 ```
 
-**Example Streamlit app use**:
-```bash
-streamlit run app.py --server.port 8501 --redis-url redis://localhost:6379 --data-dir /opt/latarnia/{env}/data/{app_id}
-```
+**Streamlit apps** are launched with the command line shown under App Types (only the Streamlit server flags are passed; no `--redis-url` or `--data-dir`).
 
 ## Environment Variables
 
-Apps can access these environment variables set by Latarnia:
+Apps get these environment variables from Latarnia:
 
-- `LATARNIA_APP_NAME`: The app's name from manifest
-- `LATARNIA_APP_VERSION`: The app's version
-- `LATARNIA_CONFIG_PATH`: Path to main Latarnia config (read-only)
-- `REDIS_HOST`: Redis server host (if redis_required: true)
-- `REDIS_PORT`: Redis server port (if redis_required: true)
-- `REDIS_PASSWORD`: Redis password if configured (if redis_required: true)
+- `ENV`: the environment name (`dev`, `tst`, `prd`), set in the generated systemd unit
+- `REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`: set **only in the generated systemd unit** (Linux) and only when `redis_required: true` (`REDIS_PASSWORD` only if configured). Under the macOS subprocess fallback they are not set; the App inherits the platform's environment and gets the Redis URL via `--redis-url`.
+- `DATABASE_URL`: when `database: true` and provisioned (unit on Linux, process environment on macOS)
+- Declared Secrets (`requires_secrets`): from the per-App secrets file (Linux) or the process environment (macOS)
+
+There are no `LATARNIA_APP_*` or `LATARNIA_CONFIG_PATH` variables.
 
 **Note**: Prefer using command-line arguments over environment variables for configuration.
 
 ## Installation Process
 
-1. **Discovery**: Main app scans `./apps/` for `latarnia.json` files
-2. **Validation**: Validates manifest format and required fields
-3. **Dependencies**: Installs Python packages from requirements.txt
-4. **Setup**: Runs setup commands from manifest
-5. **Service Creation**: Creates systemd service file (Service apps only)
-6. **Registration**: Adds app to main app registry
+Two phases:
+
+**Discovery** (`discover_apps`, at platform start and on demand):
+1. Main app scans `./apps/` for `latarnia.json` (a legacy `homehelper.json` is accepted with a deprecation warning; a folder with neither is skipped, logged at DEBUG).
+2. Validates the manifest (required fields, name pattern, `mcp_port` rejected, `main_file` exists).
+3. Checks `requires`: each required App must be registered with at least `min_version`.
+4. Provisions the Postgres database and runs migrations (when `database: true`), and sets up Redis Streams (when declared).
+5. Registers the App in the in-memory App Registry with status `discovered`.
+
+**Preparation** (`POST /api/apps/{id}/prepare`, Superuser only):
+1. Installs Python packages from `requirements.txt`.
+2. Runs `install.setup_commands`.
+3. Allocates the App's port (Service Apps).
+
+The systemd unit file (Service Apps, Linux) is generated when the App is started.
 
 ## Service Management
 
@@ -613,7 +635,7 @@ App authors don't write systemd unit files — `ServiceManager` generates one pe
 
 ### Generated Unit Shape (informational)
 
-The platform writes per-app units under `~felipe/.config/systemd/user/latarnia-{env}-{app_id}.service`:
+The platform writes per-app units under `~{user}/.config/systemd/user/latarnia-{env}-{app_id}.service` (home of the user running the platform):
 
 ```ini
 [Unit]
@@ -623,7 +645,7 @@ Wants=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/latarnia/{env}/apps/{app_id}
+WorkingDirectory=/opt/latarnia/{env}/apps/{app_folder}
 ExecStart=/opt/latarnia/{env}/.venv/bin/python {main_file} --port {port} [--mcp-port {mcp_port}] [--redis-url {url}] [--data-dir {dir}] [--db-url env:DATABASE_URL]
 Restart=on-failure
 RestartSec=5
@@ -641,7 +663,7 @@ WantedBy=default.target
 ```
 
 Notes:
-- **User-scope** unit (`systemctl --user`); no `User=` directive — the unit runs as the invoking user (felipe) by virtue of being user-scope.
+- **User-scope** unit (`systemctl --user`); no `User=` directive — the unit runs as the user running the platform by virtue of being user-scope.
 - **No `PartOf=`** — apps have independent lifetimes from the main platform and survive a `latarnia-{env}.service` restart. Reconciled at the next platform start.
 - **`Restart=on-failure`** by default (P-0005); overridable via `manifest.config.restart_policy` (`always` / `on-failure` / `never` → systemd's `no`).
 - `Environment=ENV={env}` is set so the app and the platform agree on the environment.
@@ -658,7 +680,7 @@ Generated units are user-scope; lifecycle commands need `--user`:
 - **Status**: `systemctl --user status latarnia-{env}-{app_id}.service`
 - **Logs**: `journalctl _SYSTEMD_USER_UNIT=latarnia-{env}-{app_id}.service -f` (queries the system journal — Pi has no persistent user-mode journald)
 
-In practice you don't run these by hand — use the dashboard's per-app start/stop/restart buttons or `POST /api/apps/{id}/process/{action}`. macOS dev uses `SubprocessLauncher` (Popen fork) instead of systemd; the same dashboard endpoints work transparently.
+In practice you don't run these by hand — use the dashboard's per-app start/stop/restart buttons or `POST /api/apps/{id}/process/{action}` (role `full` on the App; the dashboard hides the buttons from other roles). macOS dev uses `SubprocessLauncher` (Popen fork) instead of systemd; the same dashboard endpoints work transparently.
 
 ### macOS dev fallback
 
@@ -680,7 +702,7 @@ my_sensor_app/
 **latarnia.json**:
 ```json
 {
-  "name": "Temperature Monitor",
+  "name": "temperature_monitor",
   "version": "1.0.0",
   "description": "Monitors temperature and publishes alerts",
   "type": "service",
@@ -689,7 +711,6 @@ my_sensor_app/
   "config": {
     "has_UI": true,
     "redis_required": true,
-    "logs_dir": true,
     "data_dir": true,
     "auto_start": true,
     "restart_policy": "always"
@@ -755,23 +776,13 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--port', type=int, required=True)
 parser.add_argument('--redis-url', type=str, required=False)
 parser.add_argument('--data-dir', type=str, required=False)
-parser.add_argument('--logs-dir', type=str, required=False)
 args = parser.parse_args()
 
-# Setup logging
-if args.logs_dir:
-    logs_dir = Path(args.logs_dir) / "temperature_monitor"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.FileHandler(logs_dir / f"app_{datetime.now().strftime('%Y%m%d')}.log"),
-            logging.StreamHandler()
-        ]
-    )
-else:
-    logging.basicConfig(level=logging.INFO)
+# Setup logging: write to stderr; the platform routes it to journald or a log file
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
 
 logger = logging.getLogger(__name__)
 
@@ -789,7 +800,7 @@ if args.data_dir:
     logger.info(f"Data directory: {data_dir}")
 
 # Create FastAPI app
-app = FastAPI()
+app = FastAPI(docs_url=None, redoc_url=None)  # API docs are rendered by the platform (T-0020)
 
 # Health endpoint (REQUIRED)
 @app.get("/health")
@@ -931,7 +942,7 @@ Before deploying to Latarnia, test your app locally:
 pip install -r requirements.txt
 
 # Run with test parameters
-python app.py --port 8100 --redis-url redis://localhost:6379 --data-dir ./test_data --logs-dir ./test_logs
+python app.py --port 8100 --redis-url redis://localhost:6379 --data-dir ./test_data
 
 # Test health endpoint
 curl http://localhost:8100/health
@@ -947,16 +958,14 @@ curl http://localhost:8100/api/readings/1
 ### Validation Checklist
 - [ ] Health endpoint returns valid JSON with required fields (`health`, `message`)
 - [ ] App starts successfully with all required arguments
-- [ ] Logs are written to logs directory (if `logs_dir: true`)
+- [ ] Logs are written to stdout/stderr
 - [ ] Data persists in data directory across restarts (if `data_dir: true`)
 - [ ] Redis events are published correctly (if `redis_required: true`)
-- [ ] Published events match declared schema in manifest
 - [ ] Event subscriptions work and handlers are called
 - [ ] All REST API endpoints return valid responses (if `/ui` implemented)
 - [ ] Error handling returns proper HTTP status codes
 - [ ] App handles missing optional arguments gracefully
 - [ ] latarnia.json manifest is valid JSON with all required fields
-- [ ] Event declarations in manifest match actual implementation
 - [ ] requirements.txt includes all necessary dependencies
 
 ### Common Issues
@@ -978,7 +987,7 @@ To enable MCP, set `mcp_server` to `true` in the `config` section of your `latar
 
 ```json
 {
-  "name": "My MCP App",
+  "name": "my_mcp_app",
   "version": "1.0.0",
   "type": "service",
   "config": {
@@ -988,7 +997,7 @@ To enable MCP, set `mcp_server` to `true` in the `config` section of your `latar
 ```
 
 - **`mcp_server`** (bool): Set to `true` to declare that this app runs an MCP server.
-- The platform dynamically allocates an MCP port from the configured range (default 9001–9099) and passes it to the app via `--mcp-port` at launch.
+- The platform dynamically allocates an MCP port from the configured range (`process_manager.mcp_port_range` in `src/latarnia/core/config.py`) and passes it to the app via `--mcp-port` at launch.
 - **Do not** declare `mcp_port` in the manifest — manifests containing `mcp_port` are rejected at validation.
 
 ### Protocol Requirements
@@ -996,7 +1005,7 @@ To enable MCP, set `mcp_server` to `true` in the `config` section of your `latar
 Apps that declare `mcp_server: true` must:
 
 1. **Accept `--mcp-port` CLI argument** — the platform passes the dynamically allocated MCP port at launch. The app must start its MCP server on this port.
-2. **Run an HTTP-based MCP server** on the allocated port. The server must use HTTP transport (`sse` or `streamable-http`). **stdio transport is not supported** by the platform.
+2. **Run an HTTP-based MCP server** on the allocated port. The server must use SSE transport (the MCP Gateway connects with the SSE client, so `streamable-http` does not work). **stdio transport is not supported** by the platform.
 3. **Respond to MCP `tools/list`** — return a list of tools the app provides, following the MCP protocol specification.
 4. **Respond to MCP `tools/call`** — execute a tool invocation and return the result, following the MCP protocol specification.
 5. **Be ready to receive MCP requests after `/health` returns `good`** — the platform health monitor will probe the MCP port only after the standard `/health` check passes.
@@ -1012,9 +1021,10 @@ After the standard `/health` endpoint returns `good` or `warning`, the platform 
 
 ### Recommended Implementation
 
-Use the `mcp` Python SDK for your MCP server. Example with SSE transport:
+Use the `mcp` Python SDK for your MCP server. Example with SSE transport. `list_tools` must return `mcp_types.Tool` objects, not plain dicts: the library reads `tool.name`, so dicts fail when a client lists tools.
 
 ```python
+from mcp import types as mcp_types
 from mcp.server import Server
 from mcp.server.sse import SseServerTransport
 from starlette.applications import Starlette
@@ -1027,21 +1037,17 @@ server = Server("my-app-mcp")
 @server.list_tools()
 async def list_tools():
     return [
-        {
-            "name": "get_status",
-            "description": "Get the current status of the app",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-                "required": []
-            }
-        }
+        mcp_types.Tool(
+            name="get_status",
+            description="Get the current status of the app",
+            inputSchema={"type": "object", "properties": {}, "required": []},
+        )
     ]
 
 @server.call_tool()
 async def call_tool(name: str, arguments: dict):
     if name == "get_status":
-        return [{"type": "text", "text": "App is running normally"}]
+        return [mcp_types.TextContent(type="text", text="App is running normally")]
     raise ValueError(f"Unknown tool: {name}")
 
 # Create SSE transport
@@ -1080,9 +1086,11 @@ gateway forwards the caller's role on the SSE connection as the
 `X-Latarnia-App-Role` header (same values as the webUI header above). The role
 level matches the user's webUI role for your app.
 
-- MCP servers **may** use this header to restrict which tools they expose
-  (`tools/list`) or which they allow to execute (`tools/call`) — e.g. only
-  offer destructive/write tools to `webUI-full` and `full`.
+- MCP servers **may** use this header to restrict which tools they allow to
+  execute (`tools/call`) — e.g. only run destructive/write tools for
+  `webUI-full` and `full`. It cannot be used to vary `tools/list`: the gateway
+  fetches the list once, without a role header, and serves it to every caller
+  that has access to the App.
 - This is optional: an app that ignores the header exposes all its tools to any
   caller the gateway lets through (the gateway already requires a valid,
   in-scope machine token before connecting).
@@ -1109,7 +1117,8 @@ async def handle_sse(scope, receive, send):
 @mcp_server.call_tool()
 async def call_tool(name, arguments):
     if name == "add_item" and _role.get() not in DESTRUCTIVE_ROLES:
-        return [{"type": "text", "text": f"Error: role '{_role.get()}' may not add items"}]
+        return [mcp_types.TextContent(type="text",
+                text=f"Error: role '{_role.get()}' may not add items")]
     ...
 ```
 
@@ -1132,11 +1141,11 @@ curl -N http://localhost:9001/sse
 ## Database & Migrations
 
 ### Overview
-Apps that declare `database: true` in their manifest receive an isolated Postgres database provisioned by the platform. The connection string is passed via `--db-url` at launch.
+Apps that declare `database: true` in their manifest receive an isolated Postgres database provisioned by the platform. The connection string is passed in the `DATABASE_URL` environment variable at launch; `--db-url` carries the literal `env:DATABASE_URL`, which tells the App to read it from there.
 
 ### What the Platform Provides
-- A dedicated database named `latarnia_{app_name}`
-- A dedicated role `latarnia_{app_name}_role` with LOGIN and CONNECT privileges
+- A dedicated database and role named from `postgres.database_prefix` / `postgres.role_prefix` and the App name (`-` mapped to `_`); see `DbProvisioner._generate_names` in `src/latarnia/managers/db_provisioner.py`. The role has LOGIN and CONNECT privileges on its own database only.
+- A stable role password stored by the platform and reused across restarts
 - Automatic migration execution on first discovery and version bumps
 - A `schema_versions` table in the app database tracking applied migrations
 
@@ -1156,25 +1165,19 @@ my_app/
 **Rules:**
 - Files must be named with a numeric prefix (e.g., `001_`, `002_`) for ordering
 - Migrations run in numeric order during a single transaction
-- Each migration runs exactly once — the platform tracks applied migrations via checksums
-- On failure: the transaction rolls back, the database is dropped and recreated, and the app is NOT started
+- Each migration runs exactly once — the platform tracks applied migrations by file name in `schema_versions` (a checksum is stored but never compared, so editing an applied file has no effect)
+- On failure: the transaction rolls back and the app is NOT registered. If the database was created in that same run, it and its role are dropped (clean slate); an existing database is kept. A failed migration on a version bump marks the app `error` and keeps the database.
 - Migrations are forward-only — there is no rollback automation
 
 ### App Responsibilities
-- Use the `--db-url` connection string for all database access
+- Use the `DATABASE_URL` connection string for all database access
 - Do NOT create databases or roles — the platform handles this
 - Ship all schema changes as migration files
 - Test migrations locally before deploying
 
 ### Platform-Provided Postgres Extensions
 
-Every Latarnia-provisioned per-app database has the following extensions enabled automatically by the platform — apps do **not** need to `CREATE EXTENSION` in their migrations (the per-app role doesn't have privilege anyway):
-
-| Extension | Use case |
-|---|---|
-| `vector` (pgvector) | Vector similarity search — embeddings, RAG, semantic search |
-
-The list lives in `db_provisioner.py::DEFAULT_EXTENSIONS`. The platform runs `CREATE EXTENSION IF NOT EXISTS <ext>` for each on every provisioning pass (idempotent), so the list applies to both newly created and existing app DBs.
+Every Latarnia-provisioned per-app database has the platform-default extensions enabled automatically — apps do **not** need to `CREATE EXTENSION` in their migrations (the per-app role doesn't have privilege anyway). The extensions are listed in `db_provisioner.DEFAULT_EXTENSIONS` (see the source for the current set). The platform runs `CREATE EXTENSION IF NOT EXISTS <ext>` for each on every provisioning pass (idempotent), so the list applies to both newly created and existing app DBs.
 
 If an OS-level extension package isn't installed (e.g., `postgresql-17-pgvector` missing on the host), the platform logs a `WARNING` and continues — apps that don't need the extension are unaffected; apps that do need it will fail loudly at their own migration or runtime.
 
@@ -1221,7 +1224,7 @@ If a declared secret isn't set on the operator's master file, **the platform ref
 
 ### Operator-side contract
 
-Master file: `/opt/latarnia/{env}/secrets.env`, **mode 600** (owned by `felipe`).
+Master file: `/opt/latarnia/{env}/secrets.env`, **mode 600** (owned by the user running the platform).
 
 ```
 # /opt/latarnia/tst/secrets.env
@@ -1236,9 +1239,9 @@ Format rules:
 - Wrap values in **single quotes** to keep `$`, `=`, and whitespace literal: `KEY='val with $ and spaces'`. Without quotes, systemd would expand `$VAR` references.
 - File mode must be **600 or stricter**. The platform refuses to read a wider-mode file and logs a warning.
 
-To **rotate** a secret: edit the file, save, restart the consuming apps (dashboard restart button or `POST /api/apps/{id}/process/restart`). No platform restart needed.
+To **rotate** a secret: edit the file, save, restart the consuming apps (dashboard restart button or `POST /api/apps/{id}/process/restart`, role `full` on the App). No platform restart needed.
 
-To **inspect** what's set: `GET /api/secrets`. Returns names + last-set time + apps consuming each name. **Never returns values** — the listing is purely metadata.
+To **inspect** what's set: `GET /api/secrets` (Superuser only). Returns names + last-set time + apps consuming each name. **Never returns values** — the listing is purely metadata.
 
 ### Platform-level secrets (not app-declared)
 
@@ -1250,7 +1253,7 @@ App's environment.
 |---|---|---|
 | `LATARNIA_TOTP_ENC_KEY` | 32-byte base64 AES-256-GCM key encrypting TOTP secrets at rest. Missing → TOTP setup/login fail (logged once at startup). | all |
 | `LATARNIA_JWT_SECRET` | HS256 signing secret for machine tokens. Missing → token issuance/validation fail. | all |
-| `LATARNIA_DEV_TOTP_BYPASS` | **dev only.** Set truthy (`1`, `true`, `yes`, `on`) to make TOTP validation accept any 6-digit code, so browser test automation can log in. See below. | `dev` only |
+| `LATARNIA_DEV_TOTP_BYPASS` | **dev only.** Set truthy (`1`, `true`, `yes`, `on`; `_TRUTHY` in `src/latarnia/auth/dev_bypass.py`) to make TOTP validation accept any 6-digit code, so browser test automation can log in. See below. | `dev` only |
 
 #### `LATARNIA_DEV_TOTP_BYPASS` (T-0010)
 
@@ -1322,7 +1325,7 @@ Earlier versions silently accepted `requires_secrets` in `latarnia.json` and did
 ## Redis Streams (App-to-App Communication)
 
 ### Overview
-Redis Streams provide guaranteed-delivery, ordered messaging between apps. Unlike Redis Pub/Sub (used for platform events), Streams persist messages and support consumer groups.
+Redis Streams provide guaranteed-delivery, ordered messaging between apps. Unlike Redis Pub/Sub (which the platform does not use), Streams persist messages and support consumer groups.
 
 ### Declaration
 Apps declare their streams in the manifest:
@@ -1361,8 +1364,8 @@ The platform creates a consumer group per subscribing app. Use `XREADGROUP` and 
 
 ```python
 r = redis.from_url(redis_url)
-group = "my_app"  # Your app_id is the consumer group name
-consumer = "my_app-1"
+group = "my-app"  # Your app_id (folder name, `_` becomes `-`) is the consumer group name
+consumer = "my-app-1"
 
 while True:
     messages = r.xreadgroup(group, consumer,
@@ -1392,6 +1395,7 @@ Apps with `has_web_ui: true` serve their own HTTP-based web UI on their assigned
 - Serve HTML on `GET /` (the web UI root)
 - All assets (CSS, JS, images) must use relative paths (not absolute `/` paths)
 - The app does NOT know about the `/apps/{app_name}/` prefix — the platform strips it
+- The web UI shares the platform's origin, so a script in it runs with the viewer's session: the app must escape everything it renders
 
 ### Platform Behavior
 - `GET /apps/crm/dashboard` → proxied to `http://localhost:{port}/dashboard`
@@ -1400,10 +1404,9 @@ Apps with `has_web_ui: true` serve their own HTTP-based web UI on their assigned
 - Headers added: `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`
 
 ### Error Responses
-- App not found: 404
-- App not running: 503 with friendly error page
-- App has no web UI declared: 404
-- Connection timeout: 504
+Caddy only has a route block for a Service App that declares `has_web_ui`, is running and has an assigned port. There is no platform-rendered error page.
+- App not found, not running, or without a declared web UI: no route block, so `/apps/{name}/...` falls to the catch-all (login required, then the platform answers with its own 404)
+- App route exists but the connection to the App fails: Caddy returns 502
 
 ### Example
 A minimal web UI in a FastAPI app:
@@ -1412,7 +1415,7 @@ A minimal web UI in a FastAPI app:
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
-app = FastAPI()
+app = FastAPI(docs_url=None, redoc_url=None)  # API docs are rendered by the platform (T-0020)
 
 @app.get("/", response_class=HTMLResponse)
 async def web_ui():
@@ -1431,11 +1434,11 @@ Minimal service app that serves as a dependency target. Contains only a `/health
 ### example_full_app
 Full-featured service app demonstrating every platform capability:
 - `latarnia.json` with all manifest fields (database, mcp_server, has_web_ui, redis_streams, requires).
-- `migrations/` directory with 3 SQL migration files.
-- MCP server exposing 3 tools (list_items, add_item, get_status); discoverable via the platform's MCP gateway.
+- `migrations/` directory with SQL migration files (see the example's `migrations/`).
+- MCP server exposing tools (see the example's `app.py`); discoverable via the platform's MCP gateway.
 - Web UI (HTML page served by FastAPI at `/`); accessed through the platform's reverse proxy at `/apps/example_full_app/`.
 - Redis Streams publisher (`example.events.created`) and subscriber (`example.commands.process`).
-- REST API with `/health`, `/ui`, `/api/items`, `/api/events`.
+- REST API, public bundle route and App REST API route: see `examples/example_full_app/app.py` for the current route list.
 - Depends on `example_companion` >= 1.0.0.
 - Stdout-only logging (P-0005 Scope 4); platform routes stdout to journald on Linux.
 

@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
 
+from .login_limiter import LoginLimiter
 from .roles import ROLE_VALUES
+from .users import normalize_username
 
 import qrcode
 from qrcode.image.pure import PyPNGImage
@@ -29,6 +31,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.templating import Jinja2Templates
 
 logger = logging.getLogger("latarnia.auth.routes")
+# One INFO line per login or setup attempt: who, from where, with what result.
+# Its own level, not the root logger's: prd runs at WARNING (`logging.level`), and
+# the line must still be written there, or an attack would leave no trace. The
+# record still goes to the root handlers (console, latarnia-main.log).
+audit_logger = logging.getLogger("latarnia.auth.audit")
+audit_logger.setLevel(logging.INFO)
 
 # templates/ lives at the project root: src/latarnia/auth/routes.py -> parents[3]
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -38,6 +46,8 @@ _templates = Jinja2Templates(directory=str(PROJECT_ROOT / "templates"))
 H_USER = "X-Latarnia-User"
 H_ROLE = "X-Latarnia-App-Role"
 H_SUPER = "X-Latarnia-Is-Super"
+# Header Caddy's per-App forward_auth block sends to /auth/verify (T-0023).
+H_APP = "X-Latarnia-App"
 
 DASHBOARD_PATH = "/dashboard"
 
@@ -68,18 +78,60 @@ def safe_next(next_param: Optional[str]) -> str:
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
+# Stands for any username that cannot exist. It is the one limiter key and the
+# one audit name for all of them, so a made-up string is never stored or logged.
+INVALID_USERNAME = "<invalid>"
+
+
+def _identity(raw: str) -> str:
+    """The normalized username when it is a valid one, else INVALID_USERNAME.
+
+    Used for the limiter key and for the audit line. The submitted username is
+    input from outside: a line break in it must not reach a log line, and a
+    100,000-character one must not be kept in memory.
+    """
+    name = normalize_username(raw)
+    return name if USERNAME_RE.fullmatch(name) else INVALID_USERNAME
+
+
+def _audit(event: str, result: str, user: str, ip: str, *, reason=None,
+           user_id=None, retry_after=None) -> None:
+    """Write the audit line (T-0031). `user` must come from `_identity`, or be
+    "-" when there is none. Never pass a code or a setup token."""
+    parts = [f"auth_event={event}", f"result={result}"]
+    if reason is not None:
+        parts.append(f"reason={reason}")
+    parts.append(f"user={user}")
+    if user_id is not None:
+        parts.append(f"user_id={user_id}")
+    parts.append(f"ip={ip}")
+    if retry_after is not None:
+        parts.append(f"retry_after={retry_after}")
+    audit_logger.info(" ".join(parts))
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
 def resolve_session_user(request, session_store, user_store, cookie_name):
     """Single source of truth for cookie-based current-user resolution.
 
-    Returns the user row or None. Used by the auth router and by the platform's
-    own role-scoped endpoints (e.g. /api/apps) so the two never diverge — Scope
-    4's JWT support augments this one function.
+    Returns the user row, or None when the cookie holds no valid session, the
+    user no longer exists, or the user is not active (T-0033: a user deactivated
+    any other way than through the platform keeps no session; `/auth/verify`
+    and `/ws/activity` make the same check). Used by the auth router and by the
+    platform's own role-scoped endpoints (e.g. /api/apps) so the two never
+    diverge — Scope 4's JWT support augments this one function.
     """
     token = request.cookies.get(cookie_name)
     uid = session_store.validate_session(token)
     if not uid:
         return None
-    return user_store.get_user_by_id(uid)
+    user = user_store.get_user_by_id(uid)
+    if not user or not user["is_active"]:
+        return None
+    return user
 
 
 def require_superuser(request, *, session_store, user_store, cookie_name):
@@ -110,28 +162,21 @@ def _qr_data_uri(otpauth_uri: str) -> str:
     return f"data:image/png;base64,{b64}"
 
 
-def _extract_app_name(forwarded_uri: str) -> Optional[str]:
-    """Pull the app name out of `/apps/{name}/...`; None for other paths."""
-    if not forwarded_uri:
-        return None
-    path = forwarded_uri.split("?", 1)[0]
-    parts = [p for p in path.split("/") if p]
-    if len(parts) >= 2 and parts[0] == "apps":
-        return parts[1]
-    return None
-
-
 def build_auth_router(auth_db, user_store, session_store, totp_provider,
                       config_manager, role_store=None, app_manager=None,
-                      jwt_auth=None, token_store=None) -> APIRouter:
+                      jwt_auth=None, token_store=None,
+                      login_limiter=None) -> APIRouter:
     """Assemble the auth router.
 
     `role_store` (RoleStore) is optional. When absent (pre-Scope-3), app role
     resolves to 'full' for superusers and 'none' otherwise. `app_manager`, when
     provided, lets role assignment reject unknown app names. `jwt_auth` +
-    `token_store` (Scope 4) enable the machine-token endpoints.
+    `token_store` (Scope 4) enable the machine-token endpoints. `login_limiter`
+    (T-0031) limits failed logins; when None, one is built from `config.auth`.
     """
     router = APIRouter()
+    if login_limiter is None:
+        login_limiter = LoginLimiter.from_config(config_manager.config.auth)
     cookie_name = config_manager.config.auth.cookie_name
     role_lookup = role_store.get_role if role_store is not None else None
 
@@ -189,6 +234,13 @@ def build_auth_router(auth_db, user_store, session_store, totp_provider,
         base = str(request.base_url).rstrip("/")
         return f"{base}/auth/setup?token={quote(token)}"
 
+    def _user_by_setup_token(token: str):
+        # Postgres text cannot hold a NUL, so psycopg raises on one: such a
+        # token is simply not found.
+        if "\x00" in token:
+            return None
+        return user_store.get_user_by_setup_token(token)
+
     # ------------------------------------------------------------------
     # Setup (first-run + invited users)
     # ------------------------------------------------------------------
@@ -196,7 +248,7 @@ def build_auth_router(auth_db, user_store, session_store, totp_provider,
     @router.get("/auth/setup", response_class=HTMLResponse)
     async def get_setup(request: Request, token: Optional[str] = None):
         if token:
-            user = user_store.get_user_by_setup_token(token)
+            user = _user_by_setup_token(token)
             if not user:
                 return _render(
                     request, "auth/login.html",
@@ -226,9 +278,11 @@ def build_auth_router(auth_db, user_store, session_store, totp_provider,
     @router.post("/auth/setup")
     async def post_setup(request: Request, code: str = Form(...),
                          token: Optional[str] = None):
+        client_ip = _client_ip(request)
         if token:
-            user = user_store.get_user_by_setup_token(token)
+            user = _user_by_setup_token(token)
             if not user:
+                _audit("setup", "failed", "-", client_ip, reason="invalid_token")
                 return _render(
                     request, "auth/login.html",
                     {"error": "Invalid or expired setup link."}, status_code=400)
@@ -237,7 +291,9 @@ def build_auth_router(auth_db, user_store, session_store, totp_provider,
         else:
             return RedirectResponse("/auth/login", status_code=303)
 
+        name = _identity(user["username"])
         if not totp_provider.validate(user["id"], {"code": code}):
+            _audit("setup", "failed", name, client_ip, reason="bad_code")
             data = totp_provider.ensure_credentials(user["id"], username=user["username"])
             action = f"/auth/setup?token={quote(token)}" if token else "/auth/setup"
             return _render(request, "auth/setup.html", {
@@ -248,11 +304,12 @@ def build_auth_router(auth_db, user_store, session_store, totp_provider,
             }, status_code=400)
 
         user_store.activate_user(user["id"])
-        client_ip = request.client.host if request.client else ""
         sess = session_store.create_session(user["id"], client_ip)
+        login_limiter.record_success(client_ip, name)
         resp = RedirectResponse(DASHBOARD_PATH, status_code=303)
         _set_session_cookie(resp, sess)
         logger.info("Completed setup for user %s", user["username"])
+        _audit("setup", "ok", name, client_ip, user_id=user["id"])
         return resp
 
     # ------------------------------------------------------------------
@@ -267,18 +324,49 @@ def build_auth_router(auth_db, user_store, session_store, totp_provider,
     @router.post("/auth/login")
     async def post_login(request: Request, username: str = Form(...),
                          code: str = Form(...), next: Optional[str] = None):
-        user = user_store.get_user_by_username(username)
-        bad = (not user) or (not user["is_active"]) or \
-            (not totp_provider.validate(user["id"], {"code": code}))
-        if bad:
+        # No `await` below: check and record_failure run without a yield to the
+        # event loop, which is what makes the pair atomic (see LoginLimiter).
+        client_ip = _client_ip(request)
+        name = _identity(username)
+
+        # Before the user lookup and the code check, so a blocked attempt cannot
+        # confirm a guess and does not use up the code's TOTP window.
+        block = login_limiter.check(client_ip, name)
+        if block:
+            _audit("login", "blocked", name, client_ip, reason=block.reason,
+                   retry_after=block.retry_after)
+            resp = _render(
+                request, "auth/login.html",
+                {"error": "Too many attempts. Try again later.", "next": next},
+                status_code=429)
+            resp.headers["Retry-After"] = str(block.retry_after)
+            return resp
+
+        # A name that cannot exist is not looked up: psycopg raises on a NUL or a
+        # lone surrogate, and that attempt would be neither counted nor audited.
+        user = (None if name == INVALID_USERNAME
+                else user_store.get_user_by_username(name))
+        if not user:
+            reason = "unknown_user"
+        elif not user["is_active"]:
+            reason = "inactive_user"
+        elif not totp_provider.validate(user["id"], {"code": code}):
+            reason = "bad_code"
+        else:
+            reason = None
+        if reason:
+            # Same response whatever the reason: it goes to the log only.
+            login_limiter.record_failure(client_ip, name)
+            _audit("login", "failed", name, client_ip, reason=reason)
             return _render(
                 request, "auth/login.html",
                 {"error": "Invalid username or code.", "next": next},
                 status_code=401)
 
         user_store.touch_last_login(user["id"])
-        client_ip = request.client.host if request.client else ""
         sess = session_store.create_session(user["id"], client_ip)
+        login_limiter.record_success(client_ip, name)
+        _audit("login", "ok", name, client_ip, user_id=user["id"])
         target = safe_next(next)
         resp = RedirectResponse(target, status_code=303)
         _set_session_cookie(resp, sess)
@@ -306,11 +394,25 @@ def build_auth_router(auth_db, user_store, session_store, totp_provider,
         if not user or not user["is_active"]:
             return Response(status_code=401)
 
-        app_name = _extract_app_name(request.headers.get("X-Forwarded-Uri", ""))
+        # T-0023: Caddy names the App. The `forward_auth` block generated for
+        # `/apps/{name}/*` sets `X-Latarnia-App: {name}` on the request to
+        # /auth/verify (replacing any client value there); the catch-all block
+        # deletes it on the request to /auth/verify. The request URI is not read.
+        app_name = request.headers.get(H_APP) or None
+        role = _role_for(user, app_name)
+        if app_name is not None and role == "none":
+            # The platform, not the App, denies a caller with no role on this
+            # App. Caddy passes a forward_auth 403 back to the browser.
+            # %r: on a direct call to /auth/verify the header is client-set.
+            logger.debug("verify: no access to app %r for user %s", app_name, user["id"])
+            return Response(status_code=403, content="No access to this app")
+        # A 200 must always carry all three identity headers non-empty: Caddy
+        # 2.7.0–2.11.1 copy_headers keeps a client-sent header when verify's
+        # value is missing/empty, and the App proxy's header_up passes it on.
         headers = {
             H_USER: str(user["id"]),
             H_SUPER: "true" if user["is_superuser"] else "false",
-            H_ROLE: _role_for(user, app_name),
+            H_ROLE: role,
         }
         return Response(status_code=200, headers=headers)
 
@@ -491,6 +593,17 @@ def build_auth_router(auth_db, user_store, session_store, totp_provider,
                     status_code=403,
                     detail="Only a superuser can issue a token with the 'full' role",
                 )
+            # A token never carries more than its owner holds: on each App the
+            # role must rank at or below the caller's own role there (T-0025).
+            # Every entry is validated before any token is issued.
+            if not actor["is_superuser"]:
+                own_role = _role_for(actor, app_name)
+                if ROLE_VALUES.index(role) > ROLE_VALUES.index(own_role):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(f"Cannot grant '{role}' on '{app_name}': "
+                                f"your role there is '{own_role}'"),
+                    )
         expires_at = None
         raw_exp = body.get("expires_at")
         if raw_exp:
