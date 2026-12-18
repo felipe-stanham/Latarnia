@@ -44,7 +44,10 @@ bash tests/cache/t32_run.sh 001 002 003 004 005 006 007 008 || RC=1
 bash tests/cache/t35_run.sh 001 002 003 004 005 006 || RC=1
 #    T-0033 (test_dashboard_never_renders_app_text, test_ui_proxy_and_inactive_session): 009 (negative
 #    control against the code before T-0033) and the suite are task-time only.
-bash tests/cache/t33_run.sh 001 002 003 004 005 006 007 008 010 || RC=1
+#    BASE is pinned to ee4db79 (dev just before the T-0033 merge 84937ab): t33_run.sh defaults to
+#    origin/dev, which now contains T-0033, so 007's "page before this task has violations" control
+#    and 004/010's before/after comparisons would compare T-0033 with itself.
+BASE=ee4db79 bash tests/cache/t33_run.sh 001 002 003 004 005 006 007 008 010 || RC=1
 #    Entries with no pytest test: linger, Combined Health, Web Dashboard, Streamlit, MCP Gateway, MCP SSE.
 PYTHONPATH=src "$PY" tests/cache/regression_core.py 2>/dev/null || RC=1
 # 4) Dashboard JS function entries
